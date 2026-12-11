@@ -1,9 +1,17 @@
 const fs = require('fs')
+const fsp = require('fs/promises')
 const path = require('path')
 const { execFile } = require('child_process')
 const { promisify } = require('util')
 
 const execFileAsync = promisify(execFile)
+
+function resolveFfmpegPath() {
+  if (process.env.FFMPEG_PATH?.trim()) {
+    return process.env.FFMPEG_PATH.trim()
+  }
+  return 'ffmpeg'
+}
 
 function resolveYtDlpPath() {
   if (process.env.YTDLP_PATH?.trim()) {
@@ -117,16 +125,6 @@ function extractFormats(info) {
     })
   }
 
-  // 3. Audio options (MP3 via ffmpeg + direct M4A if available)
-  const hasVideo = results.some((r) => r.label !== 'JPG' && r.label !== 'PNG')
-  if (hasVideo) {
-    results.push({
-      label: 'MP3',
-      quality: 'Audio',
-      url: 'ytdlp-audio://mp3',
-    })
-  }
-
   const audio = rawFormats
     .filter(
       (f) =>
@@ -136,6 +134,16 @@ function extractFormats(info) {
         (!f.vcodec || f.vcodec === 'none'),
     )
     .sort((a, b) => (b.abr || 0) - (a.abr || 0))[0]
+
+  // 3. Audio options (MP3 via ffmpeg + direct M4A if available)
+  const hasVideo = results.some((r) => r.label !== 'JPG' && r.label !== 'PNG')
+  if (hasVideo || audio) {
+    results.push({
+      label: 'MP3',
+      quality: 'Audio',
+      url: audio ? `ytdlp-audio://${encodeURIComponent(audio.url)}` : 'ytdlp-audio://mp3',
+    })
+  }
 
   if (audio) {
     const label = audio.ext ? String(audio.ext).toUpperCase() : 'M4A'
@@ -346,46 +354,101 @@ async function inspectMedia(url, platform) {
   }
 }
 
+async function convertToMp3WithFfmpeg(inputSource, outputPath) {
+  const ffmpeg = resolveFfmpegPath()
+  try {
+    await execFileAsync(
+      ffmpeg,
+      [
+        '-y',
+        '-i',
+        inputSource,
+        '-vn',
+        '-c:a',
+        'libmp3lame',
+        '-q:a',
+        '2',
+        outputPath,
+      ],
+      { timeout: 90000, maxBuffer: 5 * 1024 * 1024 },
+    )
+  } catch (error) {
+    const stderr = String(error?.stderr || error?.message || '')
+    console.error('ffmpeg mp3 error:', stderr)
+
+    if (/does not contain any stream|no audio/i.test(stderr)) {
+      const err = new Error('This media does not contain an audio track.')
+      err.status = 404
+      throw err
+    }
+    throw error
+  }
+}
+
 async function downloadWithYtDlp(sourceUrl, outputPath, options = {}) {
   const ytDlp = resolveYtDlpPath()
   const opts = typeof options === 'boolean' ? { isAudio: options } : options
-  const { isAudio = false, mergeFormatId = '', extractMp3 = false } = opts
+  const {
+    isAudio = false,
+    mergeFormatId = '',
+    extractMp3 = false,
+    mp3SourceUrl = '',
+  } = opts
 
-  let args
   if (extractMp3) {
-    const outputTemplate = outputPath.replace(/\.[^.]+$/, '.%(ext)s')
-    args = [
-      '--no-playlist',
-      '--no-warnings',
-      '--force-overwrites',
-      '-x',
-      '--audio-format',
-      'mp3',
-      '--audio-quality',
-      '0',
-      '-o',
-      outputTemplate,
-      sourceUrl,
-    ]
-  } else {
-    const formatSelector = isAudio
-      ? 'ba[ext=m4a]/ba/b'
-      : mergeFormatId
-        ? `${mergeFormatId}+ba[ext=m4a]/${mergeFormatId}+ba/bv*[ext=mp4]+ba[ext=m4a]/b[ext=mp4]/b`
-        : 'bv*[ext=mp4]+ba[ext=m4a]/b[ext=mp4]/b'
+    if (isHttpUrl(mp3SourceUrl)) {
+      try {
+        await convertToMp3WithFfmpeg(mp3SourceUrl, outputPath)
+        return
+      } catch (err) {
+        if (err?.status === 404) throw err
+        // Fall back to yt-dlp source download below
+      }
+    }
 
-    args = [
-      '--no-playlist',
-      '--no-warnings',
-      '--force-overwrites',
-      '-f',
-      formatSelector,
-      ...(isAudio ? [] : ['--merge-output-format', 'mp4']),
-      '-o',
-      outputPath,
-      sourceUrl,
-    ]
+    const rawAudioPath = `${outputPath}.src`
+    try {
+      await execFileAsync(
+        ytDlp,
+        [
+          '--no-playlist',
+          '--no-warnings',
+          '--force-overwrites',
+          '-f',
+          'ba/b',
+          '-o',
+          rawAudioPath,
+          sourceUrl,
+        ],
+        { timeout: 90000, maxBuffer: 5 * 1024 * 1024 },
+      )
+      await convertToMp3WithFfmpeg(rawAudioPath, outputPath)
+      return
+    } catch (error) {
+      if (error?.status) throw error
+      throw mapYtDlpError(error)
+    } finally {
+      await fsp.unlink(rawAudioPath).catch(() => {})
+    }
   }
+
+  const formatSelector = isAudio
+    ? 'ba[ext=m4a]/ba/b'
+    : mergeFormatId
+      ? `${mergeFormatId}+ba[ext=m4a]/${mergeFormatId}+ba/bv*[ext=mp4]+ba[ext=m4a]/b[ext=mp4]/b`
+      : 'bv*[ext=mp4]+ba[ext=m4a]/b[ext=mp4]/b'
+
+  const args = [
+    '--no-playlist',
+    '--no-warnings',
+    '--force-overwrites',
+    '-f',
+    formatSelector,
+    ...(isAudio ? [] : ['--merge-output-format', 'mp4']),
+    '-o',
+    outputPath,
+    sourceUrl,
+  ]
 
   try {
     await execFileAsync(ytDlp, args, {

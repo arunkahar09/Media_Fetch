@@ -209,11 +209,16 @@ async function downloadController(req, res) {
     const mergeFormatId = isMergeRequest
       ? decodeURIComponent(format.downloadUrl.replace('ytdlp-merge://', ''))
       : ''
+    const mp3Raw = isMp3Request
+      ? decodeURIComponent(format.downloadUrl.replace('ytdlp-audio://', ''))
+      : ''
+    const mp3SourceUrl = /^https?:\/\//i.test(mp3Raw) ? mp3Raw : ''
 
     await downloadWithYtDlp(format.request.url, tempFilePath, {
       isAudio,
       mergeFormatId,
       extractMp3: isMp3Request,
+      mp3SourceUrl,
     })
 
     res.setHeader('Content-Disposition', contentDisposition)

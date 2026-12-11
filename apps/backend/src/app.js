@@ -7,6 +7,7 @@ const mediaRoutes = require('./routes/media.routes')
 const { notFoundHandler, errorHandler } = require('./middleware/errorHandler')
 
 const app = express()
+app.set('trust proxy', 1)
 
 const allowedOrigins = (
   process.env.CORS_ORIGIN || 'http://localhost:5173,http://127.0.0.1:5173'

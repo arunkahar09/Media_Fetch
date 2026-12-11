@@ -114,6 +114,24 @@ const EXT_MAP = {
   jpeg: 'jpg',
   png: 'png',
   webp: 'webp',
+  gif: 'gif',
+}
+
+function buildContentDisposition(title, fallbackId, ext) {
+  const cleaned = String(title || '')
+    .replace(/[<>:"/\\|?*\x00-\x1F]/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .slice(0, 80)
+
+  const baseName = cleaned || `media-${fallbackId}`
+  const asciiFallback =
+    baseName.replace(/[^\x20-\x7E]/g, '').replace(/[";]/g, '').trim() ||
+    `media-${fallbackId}`
+
+  const fullFile = `${baseName}.${ext}`
+  const asciiFile = `${asciiFallback}.${ext}`
+  return `attachment; filename="${asciiFile}"; filename*=UTF-8''${encodeURIComponent(fullFile)}`
 }
 
 async function downloadController(req, res) {
@@ -132,11 +150,17 @@ async function downloadController(req, res) {
   }
 
   const ext = EXT_MAP[format.label.toLowerCase()] || 'mp4'
-  const downloadName = `media-${format.id}.${ext}`
+  const contentDisposition = buildContentDisposition(
+    format.request?.title,
+    format.id,
+    ext,
+  )
+  const isMergeRequest = format.downloadUrl.startsWith('ytdlp-merge://')
+  const isMp3Request = format.downloadUrl.startsWith('ytdlp-audio://')
   const isHls = /\.m3u8(\?|$)/i.test(format.downloadUrl)
   const isAudio = ext === 'mp3' || ext === 'm4a'
 
-  if (!isHls) {
+  if (!isMergeRequest && !isMp3Request && !isHls) {
     const controller = new AbortController()
     const connectTimer = setTimeout(() => controller.abort(), 15000)
 
@@ -150,10 +174,7 @@ async function downloadController(req, res) {
       clearTimeout(connectTimer)
 
       if (upstream.ok && upstream.body) {
-        res.setHeader(
-          'Content-Disposition',
-          `attachment; filename="${downloadName}"`,
-        )
+        res.setHeader('Content-Disposition', contentDisposition)
         res.setHeader(
           'Content-Type',
           upstream.headers.get('content-type') || 'application/octet-stream',
@@ -176,15 +197,31 @@ async function downloadController(req, res) {
     }
   }
 
+  if (['jpg', 'png', 'webp', 'gif'].includes(ext)) {
+    return res.status(502).json({ error: 'Failed to fetch image source' })
+  }
+
   await ensureTempDir()
   const tempFilePath = path.join(TEMP_DIR, `${crypto.randomUUID()}.${ext}`)
   res.on('close', () => removeFileSafe(tempFilePath))
 
   try {
-    await downloadWithYtDlp(format.request.url, tempFilePath, isAudio)
+    const mergeFormatId = isMergeRequest
+      ? decodeURIComponent(format.downloadUrl.replace('ytdlp-merge://', ''))
+      : ''
 
-    return res.download(tempFilePath, downloadName, () => {
+    await downloadWithYtDlp(format.request.url, tempFilePath, {
+      isAudio,
+      mergeFormatId,
+      extractMp3: isMp3Request,
+    })
+
+    res.setHeader('Content-Disposition', contentDisposition)
+    return res.sendFile(tempFilePath, (sendErr) => {
       removeFileSafe(tempFilePath)
+      if (sendErr && !res.headersSent) {
+        res.status(500).json({ error: 'Failed to send downloaded file' })
+      }
     })
   } catch (err) {
     await removeFileSafe(tempFilePath)

@@ -57,6 +57,7 @@ function extractFormats(info) {
   const results = []
   const seenKeys = new Set()
 
+  // 1. Direct combined video+audio streams (fast streaming, already has audio)
   const combined = rawFormats
     .filter(
       (f) =>
@@ -81,27 +82,49 @@ function extractFormats(info) {
     seenKeys.add(key)
 
     results.push({ label, quality, url: item.url })
-    if (results.length >= 4) break
+    if (results.length >= 3) break
   }
 
-  if (results.length === 0) {
-    const videoOnly = rawFormats
-      .filter((f) => isHttpUrl(f?.url) && f.vcodec && f.vcodec !== 'none')
-      .sort((a, b) => (b.height || 0) - (a.height || 0))
+  // 2. Video-only HD streams (Instagram DASH / YouTube 1080p+) -> merge with audio via yt-dlp + ffmpeg
+  const videoOnly = rawFormats
+    .filter(
+      (f) =>
+        isHttpUrl(f?.url) &&
+        f.vcodec &&
+        f.vcodec !== 'none' &&
+        (!f.acodec || f.acodec === 'none'),
+    )
+    .sort((a, b) => (b.height || 0) - (a.height || 0))
 
-    if (videoOnly[0]) {
-      results.push({
-        label: videoOnly[0].ext ? String(videoOnly[0].ext).toUpperCase() : 'MP4',
-        quality: formatQuality(videoOnly[0]),
-        url: videoOnly[0].url,
-      })
-    } else if (isHttpUrl(info?.url)) {
-      results.push({
-        label: info.ext ? String(info.ext).toUpperCase() : 'MP4',
-        quality: info.height ? `${info.height}p` : 'HD',
-        url: info.url,
+  const topCombinedHeight = combined[0]?.height || 0
+  if (videoOnly[0] && (results.length === 0 || (videoOnly[0].height || 0) > topCombinedHeight)) {
+    const quality = formatQuality(videoOnly[0])
+    const key = `MP4-${quality}`
+    if (!seenKeys.has(key)) {
+      seenKeys.add(key)
+      const fmtId = videoOnly[0].format_id || 'bv*'
+      results.unshift({
+        label: 'MP4',
+        quality,
+        url: `ytdlp-merge://${encodeURIComponent(fmtId)}`,
       })
     }
+  } else if (results.length === 0 && isHttpUrl(info?.url)) {
+    results.push({
+      label: info.ext ? String(info.ext).toUpperCase() : 'MP4',
+      quality: info.height ? `${info.height}p` : 'HD',
+      url: info.url,
+    })
+  }
+
+  // 3. Audio options (MP3 via ffmpeg + direct M4A if available)
+  const hasVideo = results.some((r) => r.label !== 'JPG' && r.label !== 'PNG')
+  if (hasVideo) {
+    results.push({
+      label: 'MP3',
+      quality: 'Audio',
+      url: 'ytdlp-audio://mp3',
+    })
   }
 
   const audio = rawFormats
@@ -120,7 +143,105 @@ function extractFormats(info) {
     results.push({ label, quality, url: audio.url })
   }
 
+  // 4. Cover / thumbnail image download option
+  if (isHttpUrl(info?.thumbnail || '')) {
+    results.push({
+      label: 'JPG',
+      quality: 'Image',
+      url: info.thumbnail,
+    })
+  }
+
   return results
+}
+
+function decodeHtmlEntities(text) {
+  return String(text || '')
+    .replace(/&amp;/g, '&')
+    .replace(/&quot;/g, '"')
+    .replace(/&#39;/g, "'")
+    .replace(/&lt;/g, '<')
+    .replace(/&gt;/g, '>')
+}
+
+function extractMetaContent(html, property) {
+  const patterns = [
+    new RegExp(
+      `<meta[^>]+(?:property|name)=["']${property}["'][^>]+content=["']([^"']+)["']`,
+      'i',
+    ),
+    new RegExp(
+      `<meta[^>]+content=["']([^"']+)["'][^>]+(?:property|name)=["']${property}["']`,
+      'i',
+    ),
+  ]
+
+  for (const pattern of patterns) {
+    const match = html.match(pattern)
+    if (match?.[1]) {
+      return decodeHtmlEntities(match[1].trim())
+    }
+  }
+  return ''
+}
+
+async function inspectPublicPageFallback(url, platform) {
+  if (/\.(jpe?g|png|webp|gif|mp4|mp3|m4a)(\?|$)/i.test(url)) {
+    const extMatch = url.match(/\.(jpe?g|png|webp|gif|mp4|mp3|m4a)(?:\?|$)/i)
+    const label = extMatch ? extMatch[1].toUpperCase().replace('JPEG', 'JPG') : 'MP4'
+    return {
+      title: `${platform.name} Media`,
+      thumbnail: ['JPG', 'PNG', 'WEBP', 'GIF'].includes(label) ? url : '',
+      type: label === 'MP3' || label === 'M4A' ? 'audio' : label === 'MP4' ? 'video' : 'image',
+      platform: platform.name,
+      formats: [{ label, quality: 'Original', url }],
+    }
+  }
+
+  try {
+    const response = await fetch(url, {
+      headers: {
+        'User-Agent':
+          'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36',
+        Accept: 'text/html,application/xhtml+xml',
+      },
+      signal: AbortSignal.timeout(10000),
+    })
+
+    if (!response.ok) return null
+    const html = await response.text()
+
+    const ogVideo =
+      extractMetaContent(html, 'og:video:secure_url') ||
+      extractMetaContent(html, 'og:video')
+    const ogImage =
+      extractMetaContent(html, 'og:image:secure_url') ||
+      extractMetaContent(html, 'og:image')
+    const ogTitle =
+      extractMetaContent(html, 'og:title') ||
+      extractMetaContent(html, 'twitter:title') ||
+      `${platform.name} Media`
+
+    const formats = []
+    if (isHttpUrl(ogVideo)) {
+      formats.push({ label: 'MP4', quality: 'HD', url: ogVideo })
+    }
+    if (isHttpUrl(ogImage)) {
+      formats.push({ label: 'JPG', quality: 'Image', url: ogImage })
+    }
+
+    if (formats.length === 0) return null
+
+    return {
+      title: ogTitle.slice(0, 180) || `${platform.name} Media`,
+      thumbnail: isHttpUrl(ogImage) ? ogImage : '',
+      type: isHttpUrl(ogVideo) ? 'video' : 'image',
+      platform: platform.name,
+      formats,
+    }
+  } catch {
+    return null
+  }
 }
 
 function mapYtDlpError(error) {
@@ -174,6 +295,10 @@ async function inspectMedia(url, platform) {
     )
     stdout = result.stdout
   } catch (error) {
+    const fallback = await inspectPublicPageFallback(url, platform)
+    if (fallback) {
+      return fallback
+    }
     throw mapYtDlpError(error)
   }
 
@@ -181,13 +306,22 @@ async function inspectMedia(url, platform) {
   try {
     info = JSON.parse(stdout)
   } catch {
+    const fallback = await inspectPublicPageFallback(url, platform)
+    if (fallback) return fallback
     const err = new Error('Unexpected response from media extractor.')
     err.status = 502
     throw err
   }
 
-  const formats = extractFormats(info)
+  const primary =
+    !info?.formats?.length && Array.isArray(info?.entries) && info.entries[0]
+      ? info.entries[0]
+      : info
+
+  const formats = extractFormats(primary)
   if (formats.length === 0) {
+    const fallback = await inspectPublicPageFallback(url, platform)
+    if (fallback) return fallback
     const err = new Error(
       'No downloadable media found. The content may be private or restricted.',
     )
@@ -195,11 +329,13 @@ async function inspectMedia(url, platform) {
     throw err
   }
 
-  const title = String(info?.title || `${platform.name} Media`)
+  const title = String(primary?.title || info?.title || `${platform.name} Media`)
     .trim()
     .slice(0, 180)
 
-  const thumbnail = isHttpUrl(info?.thumbnail || '') ? info.thumbnail : ''
+  const thumbnail = isHttpUrl(primary?.thumbnail || info?.thumbnail || '')
+    ? primary?.thumbnail || info?.thumbnail
+    : ''
 
   return {
     title: title || `${platform.name} Media`,
@@ -210,25 +346,52 @@ async function inspectMedia(url, platform) {
   }
 }
 
-async function downloadWithYtDlp(sourceUrl, outputPath, isAudio = false) {
+async function downloadWithYtDlp(sourceUrl, outputPath, options = {}) {
   const ytDlp = resolveYtDlpPath()
-  const formatSelector = isAudio ? 'ba[ext=m4a]/ba/b' : 'b[ext=mp4]/b'
+  const opts = typeof options === 'boolean' ? { isAudio: options } : options
+  const { isAudio = false, mergeFormatId = '', extractMp3 = false } = opts
+
+  let args
+  if (extractMp3) {
+    const outputTemplate = outputPath.replace(/\.[^.]+$/, '.%(ext)s')
+    args = [
+      '--no-playlist',
+      '--no-warnings',
+      '--force-overwrites',
+      '-x',
+      '--audio-format',
+      'mp3',
+      '--audio-quality',
+      '0',
+      '-o',
+      outputTemplate,
+      sourceUrl,
+    ]
+  } else {
+    const formatSelector = isAudio
+      ? 'ba[ext=m4a]/ba/b'
+      : mergeFormatId
+        ? `${mergeFormatId}+ba[ext=m4a]/${mergeFormatId}+ba/bv*[ext=mp4]+ba[ext=m4a]/b[ext=mp4]/b`
+        : 'bv*[ext=mp4]+ba[ext=m4a]/b[ext=mp4]/b'
+
+    args = [
+      '--no-playlist',
+      '--no-warnings',
+      '--force-overwrites',
+      '-f',
+      formatSelector,
+      ...(isAudio ? [] : ['--merge-output-format', 'mp4']),
+      '-o',
+      outputPath,
+      sourceUrl,
+    ]
+  }
 
   try {
-    await execFileAsync(
-      ytDlp,
-      [
-        '--no-playlist',
-        '--no-warnings',
-        '--force-overwrites',
-        '-f',
-        formatSelector,
-        '-o',
-        outputPath,
-        sourceUrl,
-      ],
-      { timeout: 60000, maxBuffer: 5 * 1024 * 1024 },
-    )
+    await execFileAsync(ytDlp, args, {
+      timeout: 90000,
+      maxBuffer: 5 * 1024 * 1024,
+    })
   } catch (error) {
     throw mapYtDlpError(error)
   }

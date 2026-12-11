@@ -13,6 +13,11 @@ function resolveFfmpegPath() {
   return 'ffmpeg'
 }
 
+function getProxyArgs() {
+  const proxyUrl = process.env.YTDLP_PROXY?.trim()
+  return proxyUrl ? ['--proxy', proxyUrl] : []
+}
+
 function resolveYtDlpPath() {
   if (process.env.YTDLP_PATH?.trim()) {
     return process.env.YTDLP_PATH.trim()
@@ -265,7 +270,10 @@ function mapYtDlpError(error) {
     return err
   }
 
-  const stderr = String(error?.stderr || error?.message || '')
+  const stderr = String(error?.stderr || error?.message || '').replace(
+    /((?:https?|socks\d?):\/\/)([^:@\s]+):([^@\s]+)@/gi,
+    '$1***:***@',
+  )
   console.error('yt-dlp error:', stderr)
 
   if (/private|login|sign in|cookies|age|unavailable|404|not exist/i.test(stderr)) {
@@ -297,6 +305,7 @@ async function inspectMedia(url, platform) {
         '--skip-download',
         '--socket-timeout',
         '10',
+        ...getProxyArgs(),
         url,
       ],
       { timeout: 25000, maxBuffer: 10 * 1024 * 1024 },
@@ -414,6 +423,7 @@ async function downloadWithYtDlp(sourceUrl, outputPath, options = {}) {
           '--no-playlist',
           '--no-warnings',
           '--force-overwrites',
+          ...getProxyArgs(),
           '-f',
           'ba/b',
           '-o',
@@ -442,6 +452,7 @@ async function downloadWithYtDlp(sourceUrl, outputPath, options = {}) {
     '--no-playlist',
     '--no-warnings',
     '--force-overwrites',
+    ...getProxyArgs(),
     '-f',
     formatSelector,
     ...(isAudio ? [] : ['--merge-output-format', 'mp4']),

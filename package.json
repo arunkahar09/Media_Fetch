@@ -1,0 +1,19 @@
+{
+  "name": "mediafetch",
+  "version": "1.0.0",
+  "description": "",
+  "main": "index.js",
+  "scripts": {
+    "test": "echo \"Error: no test specified\" && exit 1",
+    "dev": "concurrently -n backend,frontend -c magenta,cyan \"npm run dev --prefix apps/backend\" \"npm run dev --prefix apps/web\"",
+    "dev:backend": "npm run dev --prefix apps/backend",
+    "dev:web": "npm run dev --prefix apps/web"
+  },
+  "keywords": [],
+  "author": "",
+  "license": "ISC",
+  "type": "commonjs",
+  "devDependencies": {
+    "concurrently": "^10.1.0"
+  }
+}

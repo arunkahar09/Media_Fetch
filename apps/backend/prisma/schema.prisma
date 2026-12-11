@@ -1,0 +1,33 @@
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "mysql"
+  url      = env("DATABASE_URL")
+}
+
+model MediaRequest {
+  id        Int           @id @default(autoincrement())
+  url       String        @db.Text
+  platform  String
+  title     String        @default("Media")
+  thumbnail String?       @db.Text
+  mediaType String        @default("video") @map("media_type")
+  status    String        @default("completed")
+  createdAt DateTime      @default(now()) @map("created_at")
+  formats   MediaFormat[]
+
+  @@map("media_requests")
+}
+
+model MediaFormat {
+  id          Int          @id @default(autoincrement())
+  requestId   Int          @map("request_id")
+  label       String
+  quality     String       @default("")
+  downloadUrl String       @map("download_url") @db.Text
+  request     MediaRequest @relation(fields: [requestId], references: [id], onDelete: Cascade)
+
+  @@map("media_formats")
+}

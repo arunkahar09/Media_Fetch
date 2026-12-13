@@ -15,7 +15,7 @@ const memoryInspectCache = new Map()
 async function getCachedInspect(url) {
   if (redis && redis.status === 'ready') {
     try {
-      const cached = await redis.get(`inspect:v2:${url}`)
+      const cached = await redis.get(`inspect:v3:${url}`)
       if (cached) return JSON.parse(cached)
     } catch {
       // Ignore cache read errors
@@ -33,7 +33,7 @@ async function getCachedInspect(url) {
 async function setCachedInspect(url, data) {
   if (redis && redis.status === 'ready') {
     try {
-      await redis.set(`inspect:v2:${url}`, JSON.stringify(data), 'EX', 600)
+      await redis.set(`inspect:v3:${url}`, JSON.stringify(data), 'EX', 600)
       return
     } catch {
       // Ignore cache write errors
@@ -157,11 +157,12 @@ async function downloadController(req, res) {
   )
   const isMergeRequest = format.downloadUrl.startsWith('ytdlp-merge://')
   const isMp3Request = format.downloadUrl.startsWith('ytdlp-audio://')
+  const isScaleRequest = format.downloadUrl.startsWith('ytdlp-scale://')
   const isHls = /\.m3u8(\?|$)/i.test(format.downloadUrl)
   const isThrottledDirectCdn = /googlevideo\.com/i.test(format.downloadUrl)
   const isAudio = ext === 'mp3' || ext === 'm4a'
 
-  if (!isMergeRequest && !isMp3Request && !isHls && !isThrottledDirectCdn) {
+  if (!isMergeRequest && !isMp3Request && !isScaleRequest && !isHls && !isThrottledDirectCdn) {
     const controller = new AbortController()
     const connectTimer = setTimeout(() => controller.abort(), 5000)
 
@@ -229,12 +230,20 @@ async function downloadController(req, res) {
       ? decodeURIComponent(format.downloadUrl.replace('ytdlp-audio://', ''))
       : ''
     const mp3SourceUrl = /^https?:\/\//i.test(mp3Raw) ? mp3Raw : ''
+    const scaleHeight = isScaleRequest
+      ? Number(format.downloadUrl.replace('ytdlp-scale://', '')) || 144
+      : 0
+    const qMatch = String(format.quality || '').match(/(\d{2,4})p/i)
+    const preferredHeight =
+      !isMergeRequest && !isScaleRequest && !isAudio && qMatch ? Number(qMatch[1]) : 0
 
     await downloadWithYtDlp(format.request.url, tempFilePath, {
       isAudio,
       mergeFormatId,
       extractMp3: isMp3Request,
       mp3SourceUrl,
+      scaleHeight,
+      preferredHeight,
     })
 
     res.setHeader('Content-Disposition', contentDisposition)

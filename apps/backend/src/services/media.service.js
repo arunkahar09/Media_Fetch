@@ -181,8 +181,46 @@ function isHttpUrl(value) {
   }
 }
 
-function formatQuality(item) {
-  if (item.height) return `${item.height}p`
+function getVideoHeight(item) {
+  const width = Number(item?.width || 0)
+  const height = Number(item?.height || 0)
+  if (width > 0 && height > 0) return Math.min(width, height)
+  if (height > 0) return height
+  return 0
+}
+
+function isH264Codec(vcodec) {
+  return /^avc1|^h264/i.test(String(vcodec || ''))
+}
+
+function isAudioOnlyFormat(f) {
+  if (!isHttpUrl(f?.url)) return false
+  if (f.acodec === 'none') return false
+  const isDeclaredAudioOnly =
+    f.vcodec === 'none' ||
+    f.resolution === 'audio only' ||
+    f.format_note === 'audio only'
+  if (!isDeclaredAudioOnly) return false
+  if (f.height || f.width) return false
+  const ext = String(f.ext || '').toLowerCase()
+  return Boolean(f.acodec) || ['m4a', 'mp3', 'aac', 'opus', 'ogg', 'wav'].includes(ext)
+}
+
+function isVideoFormat(f) {
+  if (!isHttpUrl(f?.url)) return false
+  if (f.vcodec === 'none') return false
+  if (f.resolution === 'audio only' || f.format_note === 'audio only') return false
+  const ext = String(f.ext || '').toLowerCase()
+  return (
+    Boolean(f.vcodec) ||
+    Boolean(f.height) ||
+    Boolean(f.width) ||
+    ['mp4', 'mov', 'webm', 'mkv'].includes(ext)
+  )
+}
+
+function formatQuality(item, height = getVideoHeight(item)) {
+  if (height > 0) return `${height}p`
   if (item.format_note) return String(item.format_note).slice(0, 40)
   if (item.resolution && item.resolution !== 'audio only') {
     return String(item.resolution).slice(0, 40)
@@ -190,84 +228,107 @@ function formatQuality(item) {
   return 'Standard'
 }
 
+function sortVideoFormats(a, b) {
+  const hDiff = getVideoHeight(b) - getVideoHeight(a)
+  if (hDiff !== 0) return hDiff
+  const h264Diff = (isH264Codec(b.vcodec) ? 1 : 0) - (isH264Codec(a.vcodec) ? 1 : 0)
+  if (h264Diff !== 0) return h264Diff
+  const mp4Diff = (b.ext === 'mp4' ? 1 : 0) - (a.ext === 'mp4' ? 1 : 0)
+  if (mp4Diff !== 0) return mp4Diff
+  return (b.tbr || 0) - (a.tbr || 0)
+}
+
+const DOWNGRADE_QUALITY_TIERS = [480, 360, 220, 144, 80]
+
 function extractFormats(info) {
   const rawFormats = Array.isArray(info?.formats) ? info.formats : []
-  const results = []
-  const seenKeys = new Set()
+  const videoFormats = rawFormats.filter(isVideoFormat)
 
-  // 1. Direct combined video+audio streams (fast streaming, already has audio)
-  const combined = rawFormats
-    .filter(
-      (f) =>
-        isHttpUrl(f?.url) &&
-        f.vcodec &&
-        f.vcodec !== 'none' &&
-        f.acodec &&
-        f.acodec !== 'none',
-    )
-    .sort((a, b) => {
-      const aMp4 = a.ext === 'mp4' ? 1 : 0
-      const bMp4 = b.ext === 'mp4' ? 1 : 0
-      if (aMp4 !== bMp4) return bMp4 - aMp4
-      return (b.height || 0) - (a.height || 0)
-    })
+  const combined = videoFormats
+    .filter((f) => f.acodec && f.acodec !== 'none')
+    .sort(sortVideoFormats)
 
+  const videoOnlyOrUnknown = videoFormats
+    .filter((f) => !f.acodec || f.acodec === 'none')
+    .sort(sortVideoFormats)
+
+  const videoEntries = []
+  const hasNearHeight = (h) =>
+    h === 0
+      ? videoEntries.some((v) => v.height === 0)
+      : videoEntries.some((v) => v.height > 0 && Math.abs(v.height - h) <= 15)
+
+  // 1. Combined video+audio streams (max to lowest available native resolutions)
   for (const item of combined) {
-    const label = item.ext ? String(item.ext).toUpperCase() : 'MP4'
-    const quality = formatQuality(item)
-    const key = `${label}-${quality}`
-    if (seenKeys.has(key)) continue
-    seenKeys.add(key)
-
-    results.push({ label, quality, url: item.url })
-    if (results.length >= 3) break
+    const h = getVideoHeight(item)
+    if (hasNearHeight(h)) continue
+    videoEntries.push({
+      height: h,
+      label: item.ext ? String(item.ext).toUpperCase() : 'MP4',
+      quality: formatQuality(item, h),
+      url: item.url,
+    })
   }
 
-  // 2. Video-only HD streams (Instagram DASH / YouTube 1080p+) -> merge with audio via yt-dlp + ffmpeg
-  const videoOnly = rawFormats
-    .filter(
-      (f) =>
-        isHttpUrl(f?.url) &&
-        f.vcodec &&
-        f.vcodec !== 'none' &&
-        (!f.acodec || f.acodec === 'none'),
-    )
-    .sort((a, b) => (b.height || 0) - (a.height || 0))
+  // 2. Video-only / DASH streams -> merge with audio via yt-dlp + ffmpeg
+  for (const item of videoOnlyOrUnknown) {
+    const h = getVideoHeight(item)
+    if (hasNearHeight(h)) continue
+    const fmtId = item.format_id || 'bv*'
+    videoEntries.push({
+      height: h,
+      label: 'MP4',
+      quality: formatQuality(item, h),
+      url: `ytdlp-merge://${encodeURIComponent(fmtId)}`,
+    })
+  }
 
-  const topCombinedHeight = combined[0]?.height || 0
-  if (videoOnly[0] && (results.length === 0 || (videoOnly[0].height || 0) > topCombinedHeight)) {
-    const quality = formatQuality(videoOnly[0])
-    const key = `MP4-${quality}`
-    if (!seenKeys.has(key)) {
-      seenKeys.add(key)
-      const fmtId = videoOnly[0].format_id || 'bv*'
-      results.unshift({
+  // 3. Fallback single URL if extractor omitted formats[]
+  if (videoEntries.length === 0 && isHttpUrl(info?.url)) {
+    const h = getVideoHeight(info)
+    const hasAudio = info.acodec && info.acodec !== 'none'
+    videoEntries.push({
+      height: h,
+      label: info.ext ? String(info.ext).toUpperCase() : 'MP4',
+      quality: h > 0 ? `${h}p` : 'HD',
+      url: hasAudio ? info.url : 'ytdlp-merge://best',
+    })
+  }
+
+  videoEntries.sort((a, b) => b.height - a.height)
+
+  // 4. Generate downgraded lower-resolution options (down to 220p / 144p / 80p) below max
+  const maxHeight = videoEntries[0]?.height || 0
+  if (videoEntries.length > 0 && maxHeight > 0) {
+    for (const tier of DOWNGRADE_QUALITY_TIERS) {
+      if (tier >= maxHeight - 15) continue
+      const alreadyCovered = videoEntries.some(
+        (v) => v.height > 0 && Math.abs(v.height - tier) <= 25,
+      )
+      if (alreadyCovered) continue
+
+      videoEntries.push({
+        height: tier,
         label: 'MP4',
-        quality,
-        url: `ytdlp-merge://${encodeURIComponent(fmtId)}`,
+        quality: `${tier}p`,
+        url: `ytdlp-scale://${tier}`,
       })
     }
-  } else if (results.length === 0 && isHttpUrl(info?.url)) {
-    results.push({
-      label: info.ext ? String(info.ext).toUpperCase() : 'MP4',
-      quality: info.height ? `${info.height}p` : 'HD',
-      url: info.url,
-    })
+    videoEntries.sort((a, b) => b.height - a.height)
   }
 
+  const results = videoEntries.map(({ label, quality, url }) => ({
+    label,
+    quality,
+    url,
+  }))
+
   const audio = rawFormats
-    .filter(
-      (f) =>
-        isHttpUrl(f?.url) &&
-        f.acodec &&
-        f.acodec !== 'none' &&
-        (!f.vcodec || f.vcodec === 'none'),
-    )
+    .filter(isAudioOnlyFormat)
     .sort((a, b) => (b.abr || 0) - (a.abr || 0))[0]
 
-  // 3. Audio options (MP3 via ffmpeg + direct M4A if available)
-  const hasVideo = results.some((r) => r.label !== 'JPG' && r.label !== 'PNG')
-  if (hasVideo || audio) {
+  // 5. Audio options (MP3 via ffmpeg + direct M4A if available)
+  if (results.length > 0 || audio) {
     results.push({
       label: 'MP3',
       quality: 'Audio',
@@ -281,7 +342,7 @@ function extractFormats(info) {
     results.push({ label, quality, url: audio.url })
   }
 
-  // 4. Cover / thumbnail image download option
+  // 6. Cover / thumbnail image download option
   if (isHttpUrl(info?.thumbnail || '')) {
     results.push({
       label: 'JPG',
@@ -550,6 +611,52 @@ async function convertToMp3WithFfmpeg(inputSource, outputPath) {
   }
 }
 
+async function scaleVideoWithFfmpeg(inputSource, targetHeight, outputPath) {
+  const ffmpeg = resolveFfmpegPath()
+  const h = Math.max(48, Math.min(2160, Math.round(Number(targetHeight) || 144)))
+  const scaleExpr = `scale='trunc(if(lt(iw,ih),${h},iw*${h}/ih)/2)*2':'trunc(if(lt(iw,ih),ih*${h}/iw,${h})/2)*2'`
+
+  try {
+    await execFileAsync(
+      ffmpeg,
+      [
+        '-y',
+        '-i',
+        inputSource,
+        '-vf',
+        scaleExpr,
+        '-c:v',
+        'libx264',
+        '-preset',
+        'ultrafast',
+        '-crf',
+        '28',
+        '-pix_fmt',
+        'yuv420p',
+        '-c:a',
+        'aac',
+        '-b:a',
+        '64k',
+        '-movflags',
+        '+faststart',
+        outputPath,
+      ],
+      { timeout: 120000, maxBuffer: 5 * 1024 * 1024 },
+    )
+  } catch (error) {
+    if (error?.code === 'ENOENT') {
+      const err = new Error(
+        'ffmpeg is required on the server to downgrade video quality. Install it (Windows: winget install Gyan.FFmpeg) and restart.',
+      )
+      err.status = 503
+      throw err
+    }
+    const stderr = String(error?.stderr || error?.message || '')
+    console.error('ffmpeg scale error:', stderr)
+    throw error
+  }
+}
+
 async function downloadWithYtDlp(sourceUrl, outputPath, options = {}) {
   const ytDlp = resolveYtDlpPath()
   const opts = typeof options === 'boolean' ? { isAudio: options } : options
@@ -558,7 +665,51 @@ async function downloadWithYtDlp(sourceUrl, outputPath, options = {}) {
     mergeFormatId = '',
     extractMp3 = false,
     mp3SourceUrl = '',
+    scaleHeight = 0,
+    preferredHeight = 0,
   } = opts
+
+  if (scaleHeight > 0) {
+    const rawVideoPath = `${outputPath}.src.mp4`
+    const srcSelector = `b[height>=${scaleHeight}][ext=mp4]/bv*[vcodec^=avc1][ext=mp4]+ba[ext=m4a]/bv*[ext=mp4]+ba[ext=m4a]/b[ext=mp4]/b`
+    try {
+      await execFileAsync(
+        ytDlp,
+        [
+          '--no-playlist',
+          '--no-warnings',
+          '--force-overwrites',
+          '--concurrent-fragments',
+          '8',
+          '--http-chunk-size',
+          '10M',
+          '--retries',
+          '3',
+          '--fragment-retries',
+          '3',
+          '--socket-timeout',
+          '12',
+          ...getCommonYtDlpArgs(),
+          ...getFfmpegLocationArgs(),
+          '-f',
+          srcSelector,
+          '--merge-output-format',
+          'mp4',
+          '-o',
+          rawVideoPath,
+          sourceUrl,
+        ],
+        { timeout: 120000, maxBuffer: 5 * 1024 * 1024 },
+      )
+      await scaleVideoWithFfmpeg(rawVideoPath, scaleHeight, outputPath)
+      return
+    } catch (error) {
+      if (error?.status) throw error
+      throw mapYtDlpError(error)
+    } finally {
+      await fsp.unlink(rawVideoPath).catch(() => {})
+    }
+  }
 
   if (extractMp3) {
     if (isHttpUrl(mp3SourceUrl)) {
@@ -610,9 +761,11 @@ async function downloadWithYtDlp(sourceUrl, outputPath, options = {}) {
 
   const formatSelector = isAudio
     ? 'ba[ext=m4a]/ba/b'
-    : mergeFormatId
-      ? `${mergeFormatId}+ba[ext=m4a]/${mergeFormatId}+ba/bv*[ext=mp4]+ba[ext=m4a]/b[ext=mp4]/b`
-      : 'bv*[ext=mp4]+ba[ext=m4a]/b[ext=mp4]/b'
+    : mergeFormatId && mergeFormatId !== 'best'
+      ? `${mergeFormatId}+ba[ext=m4a]/${mergeFormatId}+ba/${mergeFormatId}/bv*[vcodec^=avc1][ext=mp4]+ba[ext=m4a]/bv*[ext=mp4]+ba[ext=m4a]/b[ext=mp4]/b`
+      : preferredHeight > 0
+        ? `b[height<=${preferredHeight}][ext=mp4]/bv*[height<=${preferredHeight}][vcodec^=avc1][ext=mp4]+ba[ext=m4a]/bv*[height<=${preferredHeight}][ext=mp4]+ba[ext=m4a]/b[ext=mp4]/b`
+        : 'bv*[vcodec^=avc1][ext=mp4]+ba[ext=m4a]/bv*[ext=mp4]+ba[ext=m4a]/b[ext=mp4]/b'
 
   const args = [
     '--no-playlist',

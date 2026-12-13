@@ -355,7 +355,7 @@ export default function App() {
     }, 350)
 
     const controller = new AbortController()
-    const timeoutId = setTimeout(() => controller.abort(), 30000)
+    const timeoutId = setTimeout(() => controller.abort(), 65000)
 
     try {
       const response = await fetch(API_ENDPOINT, {

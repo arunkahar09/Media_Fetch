@@ -291,7 +291,187 @@ function mapYtDlpError(error) {
   return err
 }
 
+function inferLabelFromMedia(item, mediaUrl) {
+  const raw = String(
+    item?.label || item?.ext || item?.extension || item?.type || '',
+  )
+    .trim()
+    .toUpperCase()
+
+  if (raw.includes('MP3')) return 'MP3'
+  if (raw.includes('M4A')) return 'M4A'
+  if (raw.includes('AUDIO')) return 'MP3'
+  if (raw.includes('PNG')) return 'PNG'
+  if (raw.includes('WEBP')) return 'WEBP'
+  if (raw.includes('GIF')) return 'GIF'
+  if (raw.includes('JPG') || raw.includes('JPEG') || raw.includes('IMAGE')) {
+    return 'JPG'
+  }
+  if (raw.includes('MP4') || raw.includes('VIDEO')) return 'MP4'
+
+  const pathOnly = String(mediaUrl || '').split('?')[0].toLowerCase()
+  if (pathOnly.endsWith('.mp3')) return 'MP3'
+  if (pathOnly.endsWith('.m4a')) return 'M4A'
+  if (pathOnly.endsWith('.png')) return 'PNG'
+  if (pathOnly.endsWith('.webp')) return 'WEBP'
+  if (pathOnly.endsWith('.gif')) return 'GIF'
+  if (pathOnly.endsWith('.jpg') || pathOnly.endsWith('.jpeg')) return 'JPG'
+  return 'MP4'
+}
+
+function normalizeApifyItems(items, platform) {
+  const list = Array.isArray(items) ? items : items ? [items] : []
+  const first = list[0]
+  if (!first || typeof first !== 'object') return null
+
+  const formats = []
+  const seenUrls = new Set()
+  const addFormat = (label, quality, mediaUrl) => {
+    if (!isHttpUrl(mediaUrl) || seenUrls.has(mediaUrl)) return
+    seenUrls.add(mediaUrl)
+    formats.push({
+      label,
+      quality: String(quality || '').slice(0, 60),
+      url: mediaUrl,
+    })
+  }
+
+  for (const item of list) {
+    const nested =
+      (Array.isArray(item?.medias) && item.medias) ||
+      (Array.isArray(item?.formats) && item.formats) ||
+      (Array.isArray(item?.links) && item.links) ||
+      (Array.isArray(item?.downloads) && item.downloads) ||
+      []
+
+    for (const entry of nested) {
+      const mediaUrl =
+        entry?.direct_url || entry?.url || entry?.download_url || entry?.link || ''
+      if (!isHttpUrl(mediaUrl)) continue
+      addFormat(
+        inferLabelFromMedia(entry, mediaUrl),
+        entry?.quality || entry?.resolution || entry?.type || 'HD',
+        mediaUrl,
+      )
+    }
+
+    const directMedia =
+      item?.direct_url ||
+      item?.download_url ||
+      item?.video_url ||
+      item?.media_url ||
+      ''
+    if (isHttpUrl(directMedia)) {
+      addFormat(
+        inferLabelFromMedia(item, directMedia),
+        item?.quality || 'HD',
+        directMedia,
+      )
+    }
+
+    if (Array.isArray(item?.images)) {
+      for (const img of item.images) {
+        const imgUrl = typeof img === 'string' ? img : img?.url || img?.direct_url
+        if (isHttpUrl(imgUrl)) {
+          addFormat(inferLabelFromMedia({ type: 'image' }, imgUrl), 'Image', imgUrl)
+        }
+      }
+    }
+
+    if (isHttpUrl(item?.image_url || '')) {
+      addFormat('JPG', 'Image', item.image_url)
+    }
+  }
+
+  if (formats.length === 0) return null
+
+  const firstVideo = formats.find((f) => f.label === 'MP4')
+  const hasMp3 = formats.some((f) => f.label === 'MP3')
+  if (firstVideo && !hasMp3) {
+    formats.push({
+      label: 'MP3',
+      quality: 'Audio',
+      url: `ytdlp-audio://${encodeURIComponent(firstVideo.url)}`,
+    })
+  }
+
+  const thumbnail = isHttpUrl(first?.thumbnail || first?.cover || '')
+    ? first.thumbnail || first.cover
+    : ''
+
+  if (thumbnail && !formats.some((f) => f.url === thumbnail)) {
+    formats.push({ label: 'JPG', quality: 'Image', url: thumbnail })
+  }
+
+  const title = String(
+    first?.title || first?.caption || first?.description || `${platform.name} Media`,
+  )
+    .trim()
+    .slice(0, 180)
+
+  const primaryType =
+    formats[0]?.label === 'JPG' ||
+    formats[0]?.label === 'PNG' ||
+    formats[0]?.label === 'WEBP'
+      ? 'image'
+      : formats[0]?.label === 'MP3' || formats[0]?.label === 'M4A'
+        ? 'audio'
+        : 'video'
+
+  return {
+    title: title || `${platform.name} Media`,
+    thumbnail,
+    type: primaryType,
+    platform: platform.name,
+    formats,
+  }
+}
+
+async function inspectWithApify(url, platform) {
+  const token = process.env.APIFY_TOKEN?.trim()
+  if (!token) return null
+
+  const actorId = (
+    process.env.APIFY_ACTOR_ID?.trim() || 'easyapi~all-in-one-media-downloader'
+  ).replace('/', '~')
+
+  const endpoint = `https://api.apify.com/v2/acts/${encodeURIComponent(actorId)}/run-sync-get-dataset-items`
+
+  const response = await fetch(endpoint, {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      Authorization: `Bearer ${token}`,
+    },
+    body: JSON.stringify({ link: url }),
+    signal: AbortSignal.timeout(45000),
+  })
+
+  const raw = await response.json().catch(() => null)
+  if (!response.ok) {
+    const errMsg = raw?.error?.message || `Apify HTTP ${response.status}`
+    throw new Error(errMsg)
+  }
+
+  const normalized = normalizeApifyItems(raw, platform)
+  if (!normalized) {
+    const firstErr = Array.isArray(raw) ? raw[0]?.error || raw[0]?.message : ''
+    throw new Error(firstErr || 'Apify returned no downloadable media')
+  }
+
+  return normalized
+}
+
 async function inspectMedia(url, platform) {
+  if (process.env.APIFY_TOKEN?.trim()) {
+    try {
+      const apifyResult = await inspectWithApify(url, platform)
+      if (apifyResult) return apifyResult
+    } catch (apifyErr) {
+      console.error('Apify inspect error:', apifyErr.message)
+    }
+  }
+
   const ytDlp = resolveYtDlpPath()
 
   let stdout

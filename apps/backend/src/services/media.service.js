@@ -1,47 +1,90 @@
 const fs = require('fs')
 const fsp = require('fs/promises')
+const os = require('os')
 const path = require('path')
 const { execFile } = require('child_process')
 const { promisify } = require('util')
 
 const execFileAsync = promisify(execFile)
 
-function findWinGetBinary(packagePrefix, exeName) {
+let cachedFfmpegPath = null
+let cachedYtDlpPath = null
+let cachedCookieFilePath = null
+
+function findWindowsBinary(wingetPrefix, exeName, extraCandidates = []) {
   if (process.platform !== 'win32') return null
 
+  const candidates = [...extraCandidates]
   const localAppData =
     process.env.LOCALAPPDATA ||
     (process.env.USERPROFILE
       ? path.join(process.env.USERPROFILE, 'AppData', 'Local')
       : '')
-  if (!localAppData) return null
+  const appData = process.env.APPDATA || ''
 
-  const wingetBase = path.join(localAppData, 'Microsoft', 'WinGet')
-  const wingetLink = path.join(wingetBase, 'Links', exeName)
-  if (fs.existsSync(wingetLink)) {
-    return wingetLink
+  if (localAppData) {
+    const wingetBase = path.join(localAppData, 'Microsoft', 'WinGet')
+    candidates.push(path.join(wingetBase, 'Links', exeName))
+
+    const packagesDir = path.join(wingetBase, 'Packages')
+    if (fs.existsSync(packagesDir)) {
+      const pkgFolder = fs
+        .readdirSync(packagesDir)
+        .find((name) => name.toLowerCase().startsWith(wingetPrefix.toLowerCase()))
+
+      if (pkgFolder) {
+        const pkgRoot = path.join(packagesDir, pkgFolder)
+        candidates.push(path.join(pkgRoot, exeName))
+
+        try {
+          for (const entry of fs.readdirSync(pkgRoot, { withFileTypes: true })) {
+            if (!entry.isDirectory()) continue
+            candidates.push(path.join(pkgRoot, entry.name, exeName))
+            candidates.push(path.join(pkgRoot, entry.name, 'bin', exeName))
+          }
+        } catch {
+          // Ignore unreadable subdirectories
+        }
+      }
+    }
+
+    const pythonRoot = path.join(localAppData, 'Programs', 'Python')
+    if (fs.existsSync(pythonRoot)) {
+      try {
+        for (const entry of fs.readdirSync(pythonRoot, { withFileTypes: true })) {
+          if (entry.isDirectory()) {
+            candidates.push(path.join(pythonRoot, entry.name, 'Scripts', exeName))
+          }
+        }
+      } catch {
+        // Ignore unreadable subdirectories
+      }
+    }
   }
 
-  const packagesDir = path.join(wingetBase, 'Packages')
-  if (!fs.existsSync(packagesDir)) return null
-
-  const pkgFolder = fs
-    .readdirSync(packagesDir)
-    .find((name) => name.startsWith(packagePrefix))
-  if (!pkgFolder) return null
-
-  const pkgRoot = path.join(packagesDir, pkgFolder)
-  const directBin = path.join(pkgRoot, exeName)
-  if (fs.existsSync(directBin)) {
-    return directBin
+  if (appData) {
+    const roamingPython = path.join(appData, 'Python')
+    if (fs.existsSync(roamingPython)) {
+      try {
+        for (const entry of fs.readdirSync(roamingPython, { withFileTypes: true })) {
+          if (entry.isDirectory()) {
+            candidates.push(path.join(roamingPython, entry.name, 'Scripts', exeName))
+          }
+        }
+      } catch {
+        // Ignore unreadable subdirectories
+      }
+    }
   }
 
-  // Some WinGet packages (e.g. Gyan.FFmpeg) nest binaries under <version>/bin/
-  for (const entry of fs.readdirSync(pkgRoot, { withFileTypes: true })) {
-    if (!entry.isDirectory()) continue
-    const nestedBin = path.join(pkgRoot, entry.name, 'bin', exeName)
-    if (fs.existsSync(nestedBin)) {
-      return nestedBin
+  if (process.env.USERPROFILE) {
+    candidates.push(path.join(process.env.USERPROFILE, 'scoop', 'shims', exeName))
+  }
+  candidates.push(path.join('C:', 'ProgramData', 'chocolatey', 'bin', exeName))
+
+  for (const candidate of candidates) {
+    if (candidate && fs.existsSync(candidate)) {
+      return candidate
     }
   }
 
@@ -52,19 +95,81 @@ function resolveFfmpegPath() {
   if (process.env.FFMPEG_PATH?.trim()) {
     return process.env.FFMPEG_PATH.trim()
   }
-  return findWinGetBinary('Gyan.FFmpeg', 'ffmpeg.exe') || 'ffmpeg'
+  if (cachedFfmpegPath && fs.existsSync(cachedFfmpegPath)) {
+    return cachedFfmpegPath
+  }
+
+  const found = findWindowsBinary('Gyan.FFmpeg', 'ffmpeg.exe', [
+    path.join('C:', 'ffmpeg', 'bin', 'ffmpeg.exe'),
+  ])
+  if (found) {
+    cachedFfmpegPath = found
+    return found
+  }
+  return 'ffmpeg'
 }
 
-function getProxyArgs() {
+function getFfmpegLocationArgs() {
+  const ffmpeg = resolveFfmpegPath()
+  return ffmpeg !== 'ffmpeg' ? ['--ffmpeg-location', ffmpeg] : []
+}
+
+function resolveCookiesPath() {
+  const explicitFile = process.env.YTDLP_COOKIES_FILE?.trim()
+  if (explicitFile && fs.existsSync(explicitFile)) {
+    return explicitFile
+  }
+
+  const cookiesB64 = process.env.YTDLP_COOKIES_BASE64?.trim()
+  if (!cookiesB64) return null
+
+  const targetPath = path.join(os.tmpdir(), 'mediafetch-ytdlp-cookies.txt')
+  if (cachedCookieFilePath === targetPath && fs.existsSync(targetPath)) {
+    return targetPath
+  }
+
+  try {
+    const decoded = Buffer.from(cookiesB64, 'base64').toString('utf8')
+    if (decoded.trim()) {
+      fs.writeFileSync(targetPath, decoded, 'utf8')
+      cachedCookieFilePath = targetPath
+      return targetPath
+    }
+  } catch (err) {
+    console.error('Failed to decode YTDLP_COOKIES_BASE64:', err.message)
+  }
+  return null
+}
+
+function getCommonYtDlpArgs() {
+  const args = ['--force-ipv4']
   const proxyUrl = process.env.YTDLP_PROXY?.trim()
-  return proxyUrl ? ['--proxy', proxyUrl] : []
+  if (proxyUrl) {
+    args.push('--proxy', proxyUrl)
+  }
+  const cookiesPath = resolveCookiesPath()
+  if (cookiesPath) {
+    args.push('--cookies', cookiesPath)
+  }
+  return args
 }
 
 function resolveYtDlpPath() {
   if (process.env.YTDLP_PATH?.trim()) {
     return process.env.YTDLP_PATH.trim()
   }
-  return findWinGetBinary('yt-dlp.yt-dlp', 'yt-dlp.exe') || 'yt-dlp'
+  if (cachedYtDlpPath && fs.existsSync(cachedYtDlpPath)) {
+    return cachedYtDlpPath
+  }
+
+  const found = findWindowsBinary('yt-dlp.yt-dlp', 'yt-dlp.exe', [
+    path.join('C:', 'yt-dlp', 'yt-dlp.exe'),
+  ])
+  if (found) {
+    cachedYtDlpPath = found
+    return found
+  }
+  return 'yt-dlp'
 }
 
 function isHttpUrl(value) {
@@ -283,7 +388,9 @@ async function inspectPublicPageFallback(url, platform) {
 
 function mapYtDlpError(error) {
   if (error?.code === 'ENOENT') {
-    const err = new Error('yt-dlp is not installed on the server.')
+    const err = new Error(
+      'yt-dlp is not installed on the server. Install it (Windows: winget install yt-dlp.yt-dlp) and restart the backend.',
+    )
     err.status = 503
     return err
   }
@@ -300,6 +407,22 @@ function mapYtDlpError(error) {
   )
   console.error('yt-dlp error:', stderr)
 
+  if (/ffmpeg is not installed|ffprobe and ffmpeg not found/i.test(stderr)) {
+    const err = new Error(
+      'ffmpeg is required on the server to merge HD video/audio or convert MP3. Install it (Windows: winget install Gyan.FFmpeg) and restart.',
+    )
+    err.status = 503
+    return err
+  }
+
+  if (/confirm you.?re not a bot|not a bot|too many requests|rate.?limit|http error 429/i.test(stderr)) {
+    const err = new Error(
+      'Platform blocked this server IP (bot check / rate limit). Run locally or configure YTDLP_COOKIES_BASE64 / YTDLP_PROXY on the server.',
+    )
+    err.status = 503
+    return err
+  }
+
   if (/private|login|sign in|cookies|age|unavailable|404|not exist/i.test(stderr)) {
     const err = new Error(
       'Unable to access this media. It may be private, deleted, or require login.',
@@ -315,194 +438,7 @@ function mapYtDlpError(error) {
   return err
 }
 
-function inferLabelFromMedia(item, mediaUrl) {
-  const raw = String(
-    item?.label || item?.ext || item?.extension || item?.type || '',
-  )
-    .trim()
-    .toUpperCase()
-
-  if (raw.includes('MP3')) return 'MP3'
-  if (raw.includes('M4A')) return 'M4A'
-  if (raw.includes('AUDIO')) return 'MP3'
-  if (raw.includes('PNG')) return 'PNG'
-  if (raw.includes('WEBP')) return 'WEBP'
-  if (raw.includes('GIF')) return 'GIF'
-  if (raw.includes('JPG') || raw.includes('JPEG') || raw.includes('IMAGE')) {
-    return 'JPG'
-  }
-  if (raw.includes('MP4') || raw.includes('VIDEO')) return 'MP4'
-
-  const pathOnly = String(mediaUrl || '').split('?')[0].toLowerCase()
-  if (pathOnly.endsWith('.mp3')) return 'MP3'
-  if (pathOnly.endsWith('.m4a')) return 'M4A'
-  if (pathOnly.endsWith('.png')) return 'PNG'
-  if (pathOnly.endsWith('.webp')) return 'WEBP'
-  if (pathOnly.endsWith('.gif')) return 'GIF'
-  if (pathOnly.endsWith('.jpg') || pathOnly.endsWith('.jpeg')) return 'JPG'
-  return 'MP4'
-}
-
-function normalizeApifyItems(items, platform) {
-  const list = Array.isArray(items) ? items : items ? [items] : []
-  const first = list[0]
-  if (!first || typeof first !== 'object') return null
-
-  const formats = []
-  const seenUrls = new Set()
-  const addFormat = (label, quality, mediaUrl) => {
-    if (!isHttpUrl(mediaUrl) || /\/embed\//i.test(mediaUrl) || seenUrls.has(mediaUrl)) {
-      return
-    }
-    seenUrls.add(mediaUrl)
-    formats.push({
-      label,
-      quality: String(quality || '').slice(0, 60),
-      url: mediaUrl,
-    })
-  }
-
-  for (const rawItem of list) {
-    const item =
-      rawItem?.data && typeof rawItem.data === 'object' ? rawItem.data : rawItem
-
-    const nested =
-      (Array.isArray(item?.medias) && item.medias) ||
-      (Array.isArray(item?.formats) && item.formats) ||
-      (Array.isArray(item?.links) && item.links) ||
-      (Array.isArray(item?.downloads) && item.downloads) ||
-      []
-
-    for (const entry of nested) {
-      const mediaUrl =
-        entry?.direct_url || entry?.url || entry?.download_url || entry?.link || ''
-      if (!isHttpUrl(mediaUrl)) continue
-      addFormat(
-        inferLabelFromMedia(entry, mediaUrl),
-        entry?.quality || entry?.resolution || entry?.type || 'HD',
-        mediaUrl,
-      )
-    }
-
-    const directMedia =
-      item?.direct_url ||
-      item?.download_url ||
-      item?.video_url ||
-      item?.media_url ||
-      ''
-    if (isHttpUrl(directMedia)) {
-      addFormat(
-        inferLabelFromMedia(item, directMedia),
-        item?.quality || 'HD',
-        directMedia,
-      )
-    }
-
-    if (Array.isArray(item?.images)) {
-      for (const img of item.images) {
-        const imgUrl = typeof img === 'string' ? img : img?.url || img?.direct_url
-        if (isHttpUrl(imgUrl)) {
-          addFormat(inferLabelFromMedia({ type: 'image' }, imgUrl), 'Image', imgUrl)
-        }
-      }
-    }
-
-    if (isHttpUrl(item?.image_url || '')) {
-      addFormat('JPG', 'Image', item.image_url)
-    }
-  }
-
-  if (formats.length === 0) return null
-
-  const firstVideo = formats.find((f) => f.label === 'MP4')
-  const hasMp3 = formats.some((f) => f.label === 'MP3')
-  if (firstVideo && !hasMp3) {
-    formats.push({
-      label: 'MP3',
-      quality: 'Audio',
-      url: `ytdlp-audio://${encodeURIComponent(firstVideo.url)}`,
-    })
-  }
-
-  const thumbnail = isHttpUrl(first?.thumbnail || first?.cover || '')
-    ? first.thumbnail || first.cover
-    : ''
-
-  if (thumbnail && !formats.some((f) => f.url === thumbnail)) {
-    formats.push({ label: 'JPG', quality: 'Image', url: thumbnail })
-  }
-
-  const title = String(
-    first?.title || first?.caption || first?.description || `${platform.name} Media`,
-  )
-    .trim()
-    .slice(0, 180)
-
-  const primaryType =
-    formats[0]?.label === 'JPG' ||
-    formats[0]?.label === 'PNG' ||
-    formats[0]?.label === 'WEBP'
-      ? 'image'
-      : formats[0]?.label === 'MP3' || formats[0]?.label === 'M4A'
-        ? 'audio'
-        : 'video'
-
-  return {
-    title: title || `${platform.name} Media`,
-    thumbnail,
-    type: primaryType,
-    platform: platform.name,
-    formats,
-  }
-}
-
-async function inspectWithApify(url, platform) {
-  const token = process.env.APIFY_TOKEN?.trim()
-  if (!token) return null
-
-  const actorId = (
-    process.env.APIFY_ACTOR_ID?.trim() || 'easyapi~all-in-one-media-downloader'
-  ).replace('/', '~')
-
-  const endpoint = `https://api.apify.com/v2/acts/${encodeURIComponent(actorId)}/run-sync-get-dataset-items`
-
-  const response = await fetch(endpoint, {
-    method: 'POST',
-    headers: {
-      'Content-Type': 'application/json',
-      Authorization: `Bearer ${token}`,
-    },
-    body: JSON.stringify({ link: url }),
-    signal: AbortSignal.timeout(45000),
-  })
-
-  const raw = await response.json().catch(() => null)
-  if (!response.ok) {
-    const errMsg = raw?.error?.message || `Apify HTTP ${response.status}`
-    throw new Error(errMsg)
-  }
-
-  const normalized = normalizeApifyItems(raw, platform)
-  if (!normalized) {
-    const firstErr = Array.isArray(raw) ? raw[0]?.error || raw[0]?.message : ''
-    throw new Error(firstErr || 'Apify returned no downloadable media')
-  }
-
-  return normalized
-}
-
 async function inspectMedia(url, platform) {
-  let apifyError = null
-  if (process.env.APIFY_TOKEN?.trim()) {
-    try {
-      const apifyResult = await inspectWithApify(url, platform)
-      if (apifyResult) return apifyResult
-    } catch (apifyErr) {
-      apifyError = apifyErr
-      console.error('Apify inspect error:', apifyErr.message)
-    }
-  }
-
   const ytDlp = resolveYtDlpPath()
 
   let stdout
@@ -514,23 +450,21 @@ async function inspectMedia(url, platform) {
         '--no-playlist',
         '--no-warnings',
         '--skip-download',
+        '--no-check-formats',
         '--socket-timeout',
-        '10',
-        ...getProxyArgs(),
+        '8',
+        ...getCommonYtDlpArgs(),
         url,
       ],
-      { timeout: 25000, maxBuffer: 10 * 1024 * 1024 },
+      { timeout: 22000, maxBuffer: 10 * 1024 * 1024 },
     )
     stdout = result.stdout
   } catch (error) {
-    const fallback = await inspectPublicPageFallback(url, platform)
-    if (fallback) {
-      return fallback
-    }
-    if (apifyError && /401|402|403|token|limit|credit|paid|permission/i.test(apifyError.message)) {
-      const err = new Error(`Apify error: ${apifyError.message}`)
-      err.status = 502
-      throw err
+    if (error?.code !== 'ENOENT' && platform?.id !== 'youtube') {
+      const fallback = await inspectPublicPageFallback(url, platform)
+      if (fallback) {
+        return fallback
+      }
     }
     throw mapYtDlpError(error)
   }
@@ -645,14 +579,24 @@ async function downloadWithYtDlp(sourceUrl, outputPath, options = {}) {
           '--no-playlist',
           '--no-warnings',
           '--force-overwrites',
-          ...getProxyArgs(),
+          '--concurrent-fragments',
+          '8',
+          '--http-chunk-size',
+          '10M',
+          '--retries',
+          '3',
+          '--fragment-retries',
+          '3',
+          '--socket-timeout',
+          '12',
+          ...getCommonYtDlpArgs(),
           '-f',
           'ba/b',
           '-o',
           rawAudioPath,
           sourceUrl,
         ],
-        { timeout: 90000, maxBuffer: 5 * 1024 * 1024 },
+        { timeout: 120000, maxBuffer: 5 * 1024 * 1024 },
       )
       await convertToMp3WithFfmpeg(rawAudioPath, outputPath)
       return
@@ -674,7 +618,18 @@ async function downloadWithYtDlp(sourceUrl, outputPath, options = {}) {
     '--no-playlist',
     '--no-warnings',
     '--force-overwrites',
-    ...getProxyArgs(),
+    '--concurrent-fragments',
+    '8',
+    '--http-chunk-size',
+    '10M',
+    '--retries',
+    '3',
+    '--fragment-retries',
+    '3',
+    '--socket-timeout',
+    '12',
+    ...getCommonYtDlpArgs(),
+    ...getFfmpegLocationArgs(),
     '-f',
     formatSelector,
     ...(isAudio ? [] : ['--merge-output-format', 'mp4']),
@@ -685,7 +640,7 @@ async function downloadWithYtDlp(sourceUrl, outputPath, options = {}) {
 
   try {
     await execFileAsync(ytDlp, args, {
-      timeout: 90000,
+      timeout: 120000,
       maxBuffer: 5 * 1024 * 1024,
     })
   } catch (error) {

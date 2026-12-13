@@ -15,7 +15,7 @@ const memoryInspectCache = new Map()
 async function getCachedInspect(url) {
   if (redis && redis.status === 'ready') {
     try {
-      const cached = await redis.get(`inspect:${url}`)
+      const cached = await redis.get(`inspect:v2:${url}`)
       if (cached) return JSON.parse(cached)
     } catch {
       // Ignore cache read errors
@@ -33,7 +33,7 @@ async function getCachedInspect(url) {
 async function setCachedInspect(url, data) {
   if (redis && redis.status === 'ready') {
     try {
-      await redis.set(`inspect:${url}`, JSON.stringify(data), 'EX', 600)
+      await redis.set(`inspect:v2:${url}`, JSON.stringify(data), 'EX', 600)
       return
     } catch {
       // Ignore cache write errors
@@ -158,11 +158,12 @@ async function downloadController(req, res) {
   const isMergeRequest = format.downloadUrl.startsWith('ytdlp-merge://')
   const isMp3Request = format.downloadUrl.startsWith('ytdlp-audio://')
   const isHls = /\.m3u8(\?|$)/i.test(format.downloadUrl)
+  const isThrottledDirectCdn = /googlevideo\.com/i.test(format.downloadUrl)
   const isAudio = ext === 'mp3' || ext === 'm4a'
 
-  if (!isMergeRequest && !isMp3Request && !isHls) {
+  if (!isMergeRequest && !isMp3Request && !isHls && !isThrottledDirectCdn) {
     const controller = new AbortController()
-    const connectTimer = setTimeout(() => controller.abort(), 15000)
+    const connectTimer = setTimeout(() => controller.abort(), 5000)
 
     try {
       const upstream = await fetch(format.downloadUrl, {

@@ -6,11 +6,53 @@ const { promisify } = require('util')
 
 const execFileAsync = promisify(execFile)
 
+function findWinGetBinary(packagePrefix, exeName) {
+  if (process.platform !== 'win32') return null
+
+  const localAppData =
+    process.env.LOCALAPPDATA ||
+    (process.env.USERPROFILE
+      ? path.join(process.env.USERPROFILE, 'AppData', 'Local')
+      : '')
+  if (!localAppData) return null
+
+  const wingetBase = path.join(localAppData, 'Microsoft', 'WinGet')
+  const wingetLink = path.join(wingetBase, 'Links', exeName)
+  if (fs.existsSync(wingetLink)) {
+    return wingetLink
+  }
+
+  const packagesDir = path.join(wingetBase, 'Packages')
+  if (!fs.existsSync(packagesDir)) return null
+
+  const pkgFolder = fs
+    .readdirSync(packagesDir)
+    .find((name) => name.startsWith(packagePrefix))
+  if (!pkgFolder) return null
+
+  const pkgRoot = path.join(packagesDir, pkgFolder)
+  const directBin = path.join(pkgRoot, exeName)
+  if (fs.existsSync(directBin)) {
+    return directBin
+  }
+
+  // Some WinGet packages (e.g. Gyan.FFmpeg) nest binaries under <version>/bin/
+  for (const entry of fs.readdirSync(pkgRoot, { withFileTypes: true })) {
+    if (!entry.isDirectory()) continue
+    const nestedBin = path.join(pkgRoot, entry.name, 'bin', exeName)
+    if (fs.existsSync(nestedBin)) {
+      return nestedBin
+    }
+  }
+
+  return null
+}
+
 function resolveFfmpegPath() {
   if (process.env.FFMPEG_PATH?.trim()) {
     return process.env.FFMPEG_PATH.trim()
   }
-  return 'ffmpeg'
+  return findWinGetBinary('Gyan.FFmpeg', 'ffmpeg.exe') || 'ffmpeg'
 }
 
 function getProxyArgs() {
@@ -22,29 +64,7 @@ function resolveYtDlpPath() {
   if (process.env.YTDLP_PATH?.trim()) {
     return process.env.YTDLP_PATH.trim()
   }
-
-  if (process.platform === 'win32' && process.env.LOCALAPPDATA) {
-    const wingetBase = path.join(process.env.LOCALAPPDATA, 'Microsoft', 'WinGet')
-    const wingetLink = path.join(wingetBase, 'Links', 'yt-dlp.exe')
-    if (fs.existsSync(wingetLink)) {
-      return wingetLink
-    }
-
-    const packagesDir = path.join(wingetBase, 'Packages')
-    if (fs.existsSync(packagesDir)) {
-      const pkgFolder = fs
-        .readdirSync(packagesDir)
-        .find((name) => name.startsWith('yt-dlp.yt-dlp'))
-      if (pkgFolder) {
-        const pkgBin = path.join(packagesDir, pkgFolder, 'yt-dlp.exe')
-        if (fs.existsSync(pkgBin)) {
-          return pkgBin
-        }
-      }
-    }
-  }
-
-  return 'yt-dlp'
+  return findWinGetBinary('yt-dlp.yt-dlp', 'yt-dlp.exe') || 'yt-dlp'
 }
 
 function isHttpUrl(value) {
@@ -342,7 +362,10 @@ function normalizeApifyItems(items, platform) {
     })
   }
 
-  for (const item of list) {
+  for (const rawItem of list) {
+    const item =
+      rawItem?.data && typeof rawItem.data === 'object' ? rawItem.data : rawItem
+
     const nested =
       (Array.isArray(item?.medias) && item.medias) ||
       (Array.isArray(item?.formats) && item.formats) ||
@@ -469,11 +492,13 @@ async function inspectWithApify(url, platform) {
 }
 
 async function inspectMedia(url, platform) {
+  let apifyError = null
   if (process.env.APIFY_TOKEN?.trim()) {
     try {
       const apifyResult = await inspectWithApify(url, platform)
       if (apifyResult) return apifyResult
     } catch (apifyErr) {
+      apifyError = apifyErr
       console.error('Apify inspect error:', apifyErr.message)
     }
   }
@@ -501,6 +526,11 @@ async function inspectMedia(url, platform) {
     const fallback = await inspectPublicPageFallback(url, platform)
     if (fallback) {
       return fallback
+    }
+    if (apifyError && /401|402|403|token|limit|credit|paid|permission/i.test(apifyError.message)) {
+      const err = new Error(`Apify error: ${apifyError.message}`)
+      err.status = 502
+      throw err
     }
     throw mapYtDlpError(error)
   }
@@ -568,6 +598,12 @@ async function convertToMp3WithFfmpeg(inputSource, outputPath) {
       { timeout: 90000, maxBuffer: 5 * 1024 * 1024 },
     )
   } catch (error) {
+    if (error?.code === 'ENOENT') {
+      const err = new Error('ffmpeg is not installed on the server.')
+      err.status = 503
+      throw err
+    }
+
     const stderr = String(error?.stderr || error?.message || '')
     console.error('ffmpeg mp3 error:', stderr)
 
@@ -596,7 +632,7 @@ async function downloadWithYtDlp(sourceUrl, outputPath, options = {}) {
         await convertToMp3WithFfmpeg(mp3SourceUrl, outputPath)
         return
       } catch (err) {
-        if (err?.status === 404) throw err
+        if (err?.status === 404 || err?.status === 503) throw err
         // Fall back to yt-dlp source download below
       }
     }

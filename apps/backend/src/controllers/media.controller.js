@@ -174,18 +174,31 @@ async function downloadController(req, res) {
       clearTimeout(connectTimer)
 
       if (upstream.ok && upstream.body) {
-        res.setHeader('Content-Disposition', contentDisposition)
-        res.setHeader(
-          'Content-Type',
-          upstream.headers.get('content-type') || 'application/octet-stream',
-        )
-        const contentLength = upstream.headers.get('content-length')
-        if (contentLength) {
-          res.setHeader('Content-Length', contentLength)
-        }
+        const contentType = (
+          upstream.headers.get('content-type') || ''
+        ).toLowerCase()
+        const isNotMedia =
+          contentType.includes('text/html') ||
+          contentType.includes('application/xhtml') ||
+          contentType.includes('application/json') ||
+          contentType.includes('text/plain')
 
-        await pipeline(Readable.fromWeb(upstream.body), res)
-        return
+        if (isNotMedia) {
+          upstream.body.cancel().catch(() => {})
+        } else {
+          res.setHeader('Content-Disposition', contentDisposition)
+          res.setHeader(
+            'Content-Type',
+            contentType || 'application/octet-stream',
+          )
+          const contentLength = upstream.headers.get('content-length')
+          if (contentLength) {
+            res.setHeader('Content-Length', contentLength)
+          }
+
+          await pipeline(Readable.fromWeb(upstream.body), res)
+          return
+        }
       }
     } catch {
       clearTimeout(connectTimer)

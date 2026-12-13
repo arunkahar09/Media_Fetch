@@ -227,6 +227,7 @@ async function inspectPublicPageFallback(url, platform) {
     const ogVideo =
       extractMetaContent(html, 'og:video:secure_url') ||
       extractMetaContent(html, 'og:video')
+    const ogVideoType = extractMetaContent(html, 'og:video:type').toLowerCase()
     const ogImage =
       extractMetaContent(html, 'og:image:secure_url') ||
       extractMetaContent(html, 'og:image')
@@ -235,11 +236,14 @@ async function inspectPublicPageFallback(url, platform) {
       extractMetaContent(html, 'twitter:title') ||
       `${platform.name} Media`
 
+    const isEmbedVideo =
+      /\/embed\//i.test(ogVideo) || ogVideoType.includes('text/html')
+
     const formats = []
-    if (isHttpUrl(ogVideo)) {
+    if (isHttpUrl(ogVideo) && !isEmbedVideo) {
       formats.push({ label: 'MP4', quality: 'HD', url: ogVideo })
     }
-    if (isHttpUrl(ogImage)) {
+    if (!isEmbedVideo && isHttpUrl(ogImage)) {
       formats.push({ label: 'JPG', quality: 'Image', url: ogImage })
     }
 
@@ -248,7 +252,7 @@ async function inspectPublicPageFallback(url, platform) {
     return {
       title: ogTitle.slice(0, 180) || `${platform.name} Media`,
       thumbnail: isHttpUrl(ogImage) ? ogImage : '',
-      type: isHttpUrl(ogVideo) ? 'video' : 'image',
+      type: isHttpUrl(ogVideo) && !isEmbedVideo ? 'video' : 'image',
       platform: platform.name,
       formats,
     }
@@ -327,7 +331,9 @@ function normalizeApifyItems(items, platform) {
   const formats = []
   const seenUrls = new Set()
   const addFormat = (label, quality, mediaUrl) => {
-    if (!isHttpUrl(mediaUrl) || seenUrls.has(mediaUrl)) return
+    if (!isHttpUrl(mediaUrl) || /\/embed\//i.test(mediaUrl) || seenUrls.has(mediaUrl)) {
+      return
+    }
     seenUrls.add(mediaUrl)
     formats.push({
       label,

@@ -7,15 +7,17 @@ const prisma = require('../lib/prisma')
 const redis = require('../lib/redis')
 const { detectPlatform } = require('../services/platform.service')
 const { inspectMedia, downloadWithYtDlp } = require('../services/media.service')
+const { CHUNK_SIZE_BYTES, getStreamHeaders } = require('../services/providers/ytdlp.shared')
 const { TEMP_DIR, ensureTempDir, removeFileSafe } = require('../utils/cleanup')
 
 const INSPECT_CACHE_TTL_MS = 10 * 60 * 1000
 const memoryInspectCache = new Map()
+const inFlightInspects = new Map()
 
 async function getCachedInspect(url) {
   if (redis && redis.status === 'ready') {
     try {
-      const cached = await redis.get(`inspect:v3:${url}`)
+      const cached = await redis.get(`inspect:v5:${url}`)
       if (cached) return JSON.parse(cached)
     } catch {
       // Ignore cache read errors
@@ -33,7 +35,7 @@ async function getCachedInspect(url) {
 async function setCachedInspect(url, data) {
   if (redis && redis.status === 'ready') {
     try {
-      await redis.set(`inspect:v3:${url}`, JSON.stringify(data), 'EX', 600)
+      await redis.set(`inspect:v5:${url}`, JSON.stringify(data), 'EX', 600)
       return
     } catch {
       // Ignore cache write errors
@@ -57,13 +59,20 @@ async function inspectController(req, res) {
   if (!platform) {
     return res.status(400).json({
       error:
-        'Unsupported platform. Public Instagram, YouTube, Facebook, TikTok and X links are currently supported.',
+        'Unsupported platform. Public Instagram, YouTube, Facebook, TikTok, X, Snapchat, or direct media links are currently supported.',
     })
   }
 
   let data = await getCachedInspect(url)
   if (!data) {
-    data = await inspectMedia(url, platform)
+    let pending = inFlightInspects.get(url)
+    if (!pending) {
+      pending = inspectMedia(url, platform).finally(() => {
+        inFlightInspects.delete(url)
+      })
+      inFlightInspects.set(url, pending)
+    }
+    data = await pending
     await setCachedInspect(url, data)
   }
 
@@ -117,7 +126,7 @@ const EXT_MAP = {
   gif: 'gif',
 }
 
-function buildContentDisposition(title, fallbackId, ext) {
+function buildContentDisposition(title, fallbackId, ext, dispositionType = 'attachment') {
   const cleaned = String(title || '')
     .replace(/[<>:"/\\|?*\x00-\x1F]/g, ' ')
     .replace(/\s+/g, ' ')
@@ -131,7 +140,12 @@ function buildContentDisposition(title, fallbackId, ext) {
 
   const fullFile = `${baseName}.${ext}`
   const asciiFile = `${asciiFallback}.${ext}`
-  return `attachment; filename="${asciiFile}"; filename*=UTF-8''${encodeURIComponent(fullFile)}`
+  return `${dispositionType}; filename="${asciiFile}"; filename*=UTF-8''${encodeURIComponent(fullFile)}`
+}
+
+function parseRangeStart(rangeHeader) {
+  const match = String(rangeHeader || '').match(/^bytes=(\d+)-/i)
+  return match ? Number(match[1]) : null
 }
 
 async function downloadController(req, res) {
@@ -150,67 +164,172 @@ async function downloadController(req, res) {
   }
 
   const ext = EXT_MAP[format.label.toLowerCase()] || 'mp4'
+  const isPreview = req.query.preview === '1'
+  const requestedStart = isPreview ? parseRangeStart(req.headers.range) : null
   const contentDisposition = buildContentDisposition(
     format.request?.title,
     format.id,
     ext,
+    isPreview ? 'inline' : 'attachment',
   )
   const isMergeRequest = format.downloadUrl.startsWith('ytdlp-merge://')
   const isMp3Request = format.downloadUrl.startsWith('ytdlp-audio://')
   const isScaleRequest = format.downloadUrl.startsWith('ytdlp-scale://')
   const isHls = /\.m3u8(\?|$)/i.test(format.downloadUrl)
-  const isThrottledDirectCdn = /googlevideo\.com/i.test(format.downloadUrl)
+  const isRangeCdn = /googlevideo\.com/i.test(format.downloadUrl)
   const isAudio = ext === 'mp3' || ext === 'm4a'
 
-  if (!isMergeRequest && !isMp3Request && !isScaleRequest && !isHls && !isThrottledDirectCdn) {
-    const controller = new AbortController()
-    const connectTimer = setTimeout(() => controller.abort(), 5000)
-
-    try {
-      const upstream = await fetch(format.downloadUrl, {
-        headers: {
-          'User-Agent':
-            'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36',
-          Accept: '*/*',
-        },
-        signal: controller.signal,
+  if (!isMergeRequest && !isMp3Request && !isScaleRequest && !isHls) {
+    if (isRangeCdn) {
+      let offset = requestedStart !== null ? requestedStart : 0
+      const initialOffset = offset
+      let totalSize = null
+      let clientClosed = false
+      res.on('close', () => {
+        clientClosed = true
       })
-      clearTimeout(connectTimer)
 
-      if (upstream.ok && upstream.body) {
-        const contentType = (
-          upstream.headers.get('content-type') || ''
-        ).toLowerCase()
-        const isNotMedia =
-          contentType.includes('text/html') ||
-          contentType.includes('application/xhtml') ||
-          contentType.includes('application/json') ||
-          contentType.includes('text/plain')
+      try {
+        while (!clientClosed && (totalSize === null || offset < totalSize)) {
+          const endByte =
+            totalSize !== null
+              ? Math.min(offset + CHUNK_SIZE_BYTES - 1, totalSize - 1)
+              : offset + CHUNK_SIZE_BYTES - 1
 
-        if (isNotMedia) {
-          upstream.body.cancel().catch(() => {})
-        } else {
-          res.setHeader('Content-Disposition', contentDisposition)
-          res.setHeader(
-            'Content-Type',
-            contentType || 'application/octet-stream',
-          )
-          const contentLength = upstream.headers.get('content-length')
-          if (contentLength) {
-            res.setHeader('Content-Length', contentLength)
+          const upstream = await fetch(format.downloadUrl, {
+            headers: getStreamHeaders(format.downloadUrl, {
+              Range: `bytes=${offset}-${endByte}`,
+            }),
+            signal: AbortSignal.timeout(10000),
+          })
+
+          if (!upstream.ok || !upstream.body) {
+            upstream.body?.cancel().catch(() => {})
+            throw new Error(`Range upstream HTTP ${upstream.status}`)
           }
 
-          await pipeline(Readable.fromWeb(upstream.body), res)
+          const contentType = (upstream.headers.get('content-type') || '').toLowerCase()
+          if (
+            contentType.includes('text/html') ||
+            contentType.includes('application/xhtml') ||
+            contentType.includes('application/json') ||
+            contentType.includes('text/plain')
+          ) {
+            upstream.body.cancel().catch(() => {})
+            throw new Error('Non-media upstream response')
+          }
+
+          if (!res.headersSent) {
+            res.setHeader('Content-Disposition', contentDisposition)
+            res.setHeader('Content-Type', contentType || 'application/octet-stream')
+            res.setHeader('Accept-Ranges', 'bytes')
+            const contentRange = upstream.headers.get('content-range') || ''
+            const totalMatch = contentRange.match(/\/(\d+)$/)
+            if (totalMatch) {
+              totalSize = Number(totalMatch[1])
+              if (requestedStart !== null && initialOffset < totalSize) {
+                res.status(206)
+                res.setHeader(
+                  'Content-Range',
+                  `bytes ${initialOffset}-${totalSize - 1}/${totalSize}`,
+                )
+                res.setHeader('Content-Length', totalSize - initialOffset)
+              } else {
+                res.setHeader('Content-Length', totalSize)
+              }
+            } else {
+              const len = upstream.headers.get('content-length')
+              if (len && upstream.status === 200) res.setHeader('Content-Length', len)
+            }
+          }
+
+          if (upstream.status === 200) {
+            await pipeline(Readable.fromWeb(upstream.body), res)
+            return
+          }
+
+          let chunkBytes = 0
+          const reader = upstream.body.getReader()
+          while (!clientClosed) {
+            const { done, value } = await reader.read()
+            if (done) break
+            chunkBytes += value.byteLength
+            if (!res.write(value)) {
+              await new Promise((resolve) => res.once('drain', resolve))
+            }
+          }
+
+          if (chunkBytes === 0) break
+          offset += chunkBytes
+          if (!totalSize && chunkBytes < CHUNK_SIZE_BYTES) break
+        }
+
+        if (!res.writableEnded) res.end()
+        return
+      } catch {
+        if (res.headersSent) {
+          if (!res.destroyed) res.destroy()
           return
         }
+        // Fall back to yt-dlp below if googlevideo range stream rejected
       }
-    } catch {
-      clearTimeout(connectTimer)
-      if (res.headersSent) {
-        if (!res.destroyed) res.destroy()
-        return
+    } else {
+      const controller = new AbortController()
+      const connectTimer = setTimeout(() => controller.abort(), 5000)
+
+      try {
+        const extraHeaders =
+          isPreview && req.headers.range ? { Range: req.headers.range } : {}
+        const upstream = await fetch(format.downloadUrl, {
+          headers: getStreamHeaders(format.downloadUrl, extraHeaders),
+          signal: controller.signal,
+        })
+        clearTimeout(connectTimer)
+
+        if (upstream.ok && upstream.body) {
+          const contentType = (
+            upstream.headers.get('content-type') || ''
+          ).toLowerCase()
+          const isNotMedia =
+            contentType.includes('text/html') ||
+            contentType.includes('application/xhtml') ||
+            contentType.includes('application/json') ||
+            contentType.includes('text/plain')
+
+          if (isNotMedia) {
+            upstream.body.cancel().catch(() => {})
+          } else {
+            if (upstream.status === 206) {
+              res.status(206)
+              const upstreamRange = upstream.headers.get('content-range')
+              if (upstreamRange) res.setHeader('Content-Range', upstreamRange)
+            }
+            const acceptRanges = upstream.headers.get('accept-ranges')
+            if (acceptRanges || isPreview) {
+              res.setHeader('Accept-Ranges', acceptRanges || 'bytes')
+            }
+            res.setHeader('Content-Disposition', contentDisposition)
+            res.setHeader(
+              'Content-Type',
+              contentType || 'application/octet-stream',
+            )
+            const contentLength = upstream.headers.get('content-length')
+            if (contentLength) {
+              res.setHeader('Content-Length', contentLength)
+            }
+
+            await pipeline(Readable.fromWeb(upstream.body), res)
+            return
+          }
+        }
+      } catch {
+        clearTimeout(connectTimer)
+        if (res.headersSent) {
+          if (!res.destroyed) res.destroy()
+          return
+        }
+        // Fall back to yt-dlp temp download below if direct stream fails
       }
-      // Fall back to yt-dlp temp download below if direct stream fails
     }
   }
 
@@ -223,16 +342,45 @@ async function downloadController(req, res) {
   res.on('close', () => removeFileSafe(tempFilePath))
 
   try {
-    const mergeFormatId = isMergeRequest
-      ? decodeURIComponent(format.downloadUrl.replace('ytdlp-merge://', ''))
-      : ''
+    let mergeFormatId = ''
+    let mergeVideoUrl = ''
+    let mergeAudioUrl = ''
+    if (isMergeRequest) {
+      const mergePayload = format.downloadUrl.replace('ytdlp-merge://', '')
+      const [rawFmt = '', rawVid = '', rawAud = ''] = mergePayload.split('|')
+      mergeFormatId = decodeURIComponent(rawFmt)
+      try {
+        const decodedVid = rawVid ? decodeURIComponent(rawVid) : ''
+        const decodedAud = rawAud ? decodeURIComponent(rawAud) : ''
+        if (/^https?:\/\//i.test(decodedVid) && /^https?:\/\//i.test(decodedAud)) {
+          mergeVideoUrl = decodedVid
+          mergeAudioUrl = decodedAud
+        }
+      } catch {
+        // Ignore malformed optional merge URLs
+      }
+    }
+
     const mp3Raw = isMp3Request
       ? decodeURIComponent(format.downloadUrl.replace('ytdlp-audio://', ''))
       : ''
     const mp3SourceUrl = /^https?:\/\//i.test(mp3Raw) ? mp3Raw : ''
-    const scaleHeight = isScaleRequest
-      ? Number(format.downloadUrl.replace('ytdlp-scale://', '')) || 144
-      : 0
+    let scaleHeight = 0
+    let scaleSourceUrl = ''
+    if (isScaleRequest) {
+      const scalePayload = format.downloadUrl.replace('ytdlp-scale://', '')
+      const [rawH, rawSrc = ''] = scalePayload.split('|')
+      scaleHeight = Number(rawH) || 144
+      if (rawSrc) {
+        try {
+          const decoded = decodeURIComponent(rawSrc)
+          if (/^https?:\/\//i.test(decoded)) scaleSourceUrl = decoded
+        } catch {
+          // Ignore malformed optional scale source URL
+        }
+      }
+    }
+
     const qMatch = String(format.quality || '').match(/(\d{2,4})p/i)
     const preferredHeight =
       !isMergeRequest && !isScaleRequest && !isAudio && qMatch ? Number(qMatch[1]) : 0
@@ -240,9 +388,12 @@ async function downloadController(req, res) {
     await downloadWithYtDlp(format.request.url, tempFilePath, {
       isAudio,
       mergeFormatId,
+      mergeVideoUrl,
+      mergeAudioUrl,
       extractMp3: isMp3Request,
       mp3SourceUrl,
       scaleHeight,
+      scaleSourceUrl,
       preferredHeight,
     })
 

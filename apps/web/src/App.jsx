@@ -107,6 +107,7 @@ const NAV_TABS = [
   'Facebook',
   'TikTok',
   'X',
+  'Snapchat',
   'About',
 ]
 
@@ -151,11 +152,48 @@ const PLATFORMS = [
     grad: 'from-slate-900 to-slate-500',
     domains: ['x.com', 'twitter.com'],
   },
+  {
+    id: 'snapchat',
+    name: 'Snapchat',
+    desc: 'Spotlight & Stories',
+    icon: Sparkles,
+    grad: 'from-amber-400 to-yellow-500',
+    domains: ['snapchat.com', 't.snapchat.com'],
+  },
 ]
+
+const DIRECT_MEDIA_EXT_REGEX = /\.(mp4|mov|webm|mkv|mp3|m4a|aac|ogg|wav|jpe?g|png|webp|gif)$/i
+
+const PLATFORM_TAB_MAP = {
+  Instagram: {
+    badge: 'Instagram Downloader • Reels, Photos, Stories',
+    placeholder: 'Paste your public Instagram Reel or Post URL...',
+  },
+  YouTube: {
+    badge: 'YouTube Downloader • Videos, Shorts, MP3',
+    placeholder: 'Paste your public YouTube Video or Shorts URL...',
+  },
+  Facebook: {
+    badge: 'Facebook Downloader • Videos & Reels',
+    placeholder: 'Paste your public Facebook Video or fb.watch URL...',
+  },
+  TikTok: {
+    badge: 'TikTok Downloader • Videos & Audio',
+    placeholder: 'Paste your public TikTok Video URL...',
+  },
+  X: {
+    badge: 'X / Twitter Downloader • Videos & GIFs',
+    placeholder: 'Paste your public X / Twitter post URL...',
+  },
+  Snapchat: {
+    badge: 'Snapchat Downloader • Spotlight & Stories',
+    placeholder: 'Paste your public Snapchat Spotlight URL...',
+  },
+}
 
 const FAQS = [
   {
-    q: 'Is VideoDropper Pro free?',
+    q: 'Is VideoDropper free?',
     a: 'The frontend is free to use. Authorized API providers may have their own terms and limits.',
   },
   {
@@ -185,13 +223,18 @@ function detectPlatform(value) {
 
     const hostname = parsed.hostname.replace(/^www\./, '').toLowerCase()
 
-    return (
-      PLATFORMS.find((platform) =>
-        platform.domains.some(
-          (domain) => hostname === domain || hostname.endsWith(`.${domain}`),
-        ),
-      ) || null
+    const matched = PLATFORMS.find((platform) =>
+      platform.domains.some(
+        (domain) => hostname === domain || hostname.endsWith(`.${domain}`),
+      ),
     )
+    if (matched) return matched
+
+    if (DIRECT_MEDIA_EXT_REGEX.test(parsed.pathname || '')) {
+      return { id: 'direct', name: 'Direct Link', desc: 'Video, Audio, Image' }
+    }
+
+    return null
   } catch {
     return null
   }
@@ -216,11 +259,14 @@ export default function App() {
     }
   })
   const [mobileOpen, setMobileOpen] = useState(false)
+  const [activeTab, setActiveTab] = useState('Home')
   const [loading, setLoading] = useState(false)
   const [progress, setProgress] = useState(0)
   const [error, setError] = useState('')
   const [result, setResult] = useState(null)
   const [selectedFormat, setSelectedFormat] = useState(null)
+  const [previewOpen, setPreviewOpen] = useState(false)
+  const [previewError, setPreviewError] = useState(false)
   const [toast, setToast] = useState(null)
   const [history, setHistory] = useState(() => {
     try {
@@ -281,8 +327,11 @@ export default function App() {
     setToast({ message, type })
   }
 
+  const activePlatformHint = PLATFORM_TAB_MAP[activeTab] || null
+
   const handleNavClick = (tab) => {
     setMobileOpen(false)
+    setActiveTab(tab)
 
     if (tab === 'Home') {
       window.scrollTo({ top: 0, behavior: 'smooth' })
@@ -320,6 +369,8 @@ export default function App() {
     setError('')
     setResult(null)
     setSelectedFormat(null)
+    setPreviewOpen(false)
+    setPreviewError(false)
 
     if (!trimmedUrl) {
       setError('Please paste a public media URL.')
@@ -333,7 +384,7 @@ export default function App() {
 
     if (!platform) {
       setError(
-        'Unsupported platform. Public Instagram, YouTube, Facebook, TikTok and X links are currently supported.',
+        'Unsupported platform. Public Instagram, YouTube, Facebook, TikTok, X, Snapchat, or direct media links are supported.',
       )
       return
     }
@@ -450,6 +501,34 @@ export default function App() {
     showToast('Your file is on its way!')
   }
 
+  const previewFormat = useMemo(() => {
+    const formats = result?.formats || []
+    if (!formats.length) return null
+
+    const videoLabels = new Set(['MP4', 'MOV', 'WEBM', 'MKV'])
+    const audioLabels = new Set(['MP3', 'M4A', 'OGG', 'WAV'])
+
+    const directVideo = formats.find(
+      (f) => videoLabels.has(f.label) && /^https?:\/\//i.test(f.url || ''),
+    )
+    if (directVideo) return { ...directVideo, kind: 'video' }
+
+    const anyVideo = formats.find(
+      (f) => videoLabels.has(f.label) && !String(f.url || '').startsWith('ytdlp-scale://'),
+    )
+    if (anyVideo) return { ...anyVideo, kind: 'video' }
+
+    const audio = formats.find((f) => audioLabels.has(f.label))
+    if (audio) return { ...audio, kind: 'audio' }
+
+    return null
+  }, [result])
+
+  const previewUrl = useMemo(() => {
+    if (!previewFormat?.id || !API_ENDPOINT) return ''
+    return API_ENDPOINT.replace(/\/inspect\/?$/, `/download/${previewFormat.id}?preview=1`)
+  }, [previewFormat])
+
   const copyText = async (text) => {
     try {
       await navigator.clipboard.writeText(text)
@@ -469,26 +548,38 @@ export default function App() {
 
       <header className="sticky top-0 z-50 border-b border-slate-100 bg-white/80 backdrop-blur-xl dark:border-white/10 dark:bg-[#0a0a14]/80">
         <nav className="mx-auto flex h-20 max-w-7xl items-center justify-between px-4 sm:px-6">
-          <a href="#" className="flex items-center gap-2.5">
+          <a
+            href="#"
+            onClick={() => handleNavClick('Home')}
+            className="flex items-center gap-2.5"
+          >
             <span className="grid h-10 w-10 place-items-center rounded-2xl bg-gradient-to-br from-violet-600 via-purple-600 to-blue-500 text-white shadow-lg shadow-violet-500/30">
               <Download size={20} />
             </span>
             <span className="text-xl font-extrabold tracking-tight">
-              VideoDropper <span className="text-violet-600">Pro</span>
+              Video<span className="text-violet-600">Dropper</span>
             </span>
           </a>
 
           <div className="hidden items-center gap-1 rounded-full bg-slate-100/80 p-1 lg:flex dark:bg-white/5">
-            {NAV_TABS.map((tab) => (
-              <button
-                type="button"
-                key={tab}
-                onClick={() => handleNavClick(tab)}
-                className="rounded-full px-3.5 py-2 text-sm font-medium text-slate-600 transition hover:text-slate-900 dark:text-slate-300 dark:hover:text-white"
-              >
-                {tab}
-              </button>
-            ))}
+            {NAV_TABS.map((tab) => {
+              const isActive = activeTab === tab
+              return (
+                <button
+                  type="button"
+                  key={tab}
+                  aria-current={isActive ? 'page' : undefined}
+                  onClick={() => handleNavClick(tab)}
+                  className={`rounded-full px-3.5 py-2 text-sm font-medium transition ${
+                    isActive
+                      ? 'bg-violet-600 text-white shadow-sm'
+                      : 'text-slate-600 hover:text-slate-900 dark:text-slate-300 dark:hover:text-white'
+                  }`}
+                >
+                  {tab}
+                </button>
+              )
+            })}
           </div>
 
           <div className="flex items-center gap-2">
@@ -515,16 +606,24 @@ export default function App() {
 
         {mobileOpen && (
           <div className="flex flex-wrap gap-2 px-4 pb-4 lg:hidden">
-            {NAV_TABS.map((tab) => (
-              <button
-                type="button"
-                key={tab}
-                onClick={() => handleNavClick(tab)}
-                className="rounded-full bg-slate-100 px-3 py-2 text-sm dark:bg-white/10"
-              >
-                {tab}
-              </button>
-            ))}
+            {NAV_TABS.map((tab) => {
+              const isActive = activeTab === tab
+              return (
+                <button
+                  type="button"
+                  key={tab}
+                  aria-current={isActive ? 'page' : undefined}
+                  onClick={() => handleNavClick(tab)}
+                  className={`rounded-full px-3 py-2 text-sm font-medium transition ${
+                    isActive
+                      ? 'bg-violet-600 text-white'
+                      : 'bg-slate-100 text-slate-700 dark:bg-white/10 dark:text-slate-200'
+                  }`}
+                >
+                  {tab}
+                </button>
+              )
+            })}
           </div>
         )}
       </header>
@@ -533,7 +632,7 @@ export default function App() {
         <section className="pb-10 pt-12 text-center sm:pt-16">
           <div className="inline-flex items-center gap-2 rounded-full border border-violet-100 bg-white px-4 py-1.5 text-xs font-semibold text-violet-700 shadow-sm dark:border-white/10 dark:bg-white/5 dark:text-violet-300">
             <Sparkles size={14} />
-            Trusted Public Media Downloader
+            {activePlatformHint?.badge || 'Trusted Public Media Downloader'}
           </div>
 
           <h1 className="mt-5 text-4xl font-black leading-[1.08] tracking-tight sm:text-6xl">
@@ -564,7 +663,9 @@ export default function App() {
                       handleDownload()
                     }
                   }}
-                  placeholder="Paste your public media URL..."
+                  placeholder={
+                    activePlatformHint?.placeholder || 'Paste your public media URL...'
+                  }
                   className="min-w-0 flex-1 bg-transparent outline-none placeholder:text-slate-400"
                 />
 
@@ -647,19 +748,87 @@ export default function App() {
 
           {result && !loading && (
             <div className="mx-auto mt-6 max-w-3xl rounded-3xl border border-slate-200 bg-white p-4 text-left shadow-xl sm:p-5 dark:border-white/10 dark:bg-white/[0.06]">
-              <div className="flex flex-col gap-4 sm:flex-row">
-                {result.thumbnail ? (
-                  <img
-                    src={result.thumbnail}
-                    alt={result.title || 'Media preview'}
-                    referrerPolicy="no-referrer"
-                    className="h-40 w-full rounded-2xl object-cover sm:w-40"
-                  />
-                ) : (
-                  <div className="grid h-40 w-full place-items-center rounded-2xl bg-violet-100 text-violet-600 sm:w-40 dark:bg-violet-500/20 dark:text-violet-300">
-                    <Play />
+              {previewOpen && previewUrl && (
+                <div className="mb-4 overflow-hidden rounded-2xl border border-slate-200 bg-black/95 dark:border-white/10">
+                  <div className="flex items-center justify-between bg-slate-900/80 px-3 py-2 text-xs font-medium text-white">
+                    <span>
+                      Preview • {previewFormat?.label}
+                      {previewFormat?.quality ? ` (${previewFormat.quality})` : ''}
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() => setPreviewOpen(false)}
+                      aria-label="Close preview"
+                      className="rounded-full p-1 text-slate-300 hover:bg-white/10 hover:text-white"
+                    >
+                      <X size={15} />
+                    </button>
                   </div>
-                )}
+
+                  {previewError ? (
+                    <p className="p-6 text-center text-sm text-slate-300">
+                      Preview unavailable for this stream. Use the Download button below.
+                    </p>
+                  ) : previewFormat?.kind === 'audio' ? (
+                    <div className="p-4">
+                      <audio
+                        src={previewUrl}
+                        controls
+                        autoPlay
+                        onError={() => setPreviewError(true)}
+                        className="w-full"
+                      />
+                    </div>
+                  ) : (
+                    <video
+                      src={previewUrl}
+                      poster={result.thumbnail || undefined}
+                      controls
+                      autoPlay
+                      playsInline
+                      onError={() => setPreviewError(true)}
+                      className="max-h-80 w-full bg-black object-contain"
+                    />
+                  )}
+                </div>
+              )}
+
+              <div className="flex flex-col gap-4 sm:flex-row">
+                <button
+                  type="button"
+                  disabled={!previewUrl}
+                  onClick={() => {
+                    if (!previewUrl) return
+                    setPreviewError(false)
+                    setPreviewOpen((open) => !open)
+                  }}
+                  title={previewUrl ? 'Click to preview media' : undefined}
+                  aria-label={previewUrl ? 'Preview media' : 'Media thumbnail'}
+                  className={`group relative h-40 w-full shrink-0 overflow-hidden rounded-2xl sm:w-40 ${
+                    previewUrl ? 'cursor-pointer' : 'cursor-default'
+                  }`}
+                >
+                  {result.thumbnail ? (
+                    <img
+                      src={result.thumbnail}
+                      alt={result.title || 'Media preview'}
+                      referrerPolicy="no-referrer"
+                      className="h-full w-full object-cover transition duration-200 group-hover:scale-105"
+                    />
+                  ) : (
+                    <div className="grid h-full w-full place-items-center bg-violet-100 text-violet-600 dark:bg-violet-500/20 dark:text-violet-300">
+                      <Play />
+                    </div>
+                  )}
+
+                  {previewUrl && (
+                    <span className="absolute inset-0 grid place-items-center bg-black/25 transition group-hover:bg-black/40">
+                      <span className="grid h-11 w-11 place-items-center rounded-full bg-white/90 text-slate-900 shadow-lg transition group-hover:scale-110">
+                        <Play size={18} className="translate-x-0.5" />
+                      </span>
+                    </span>
+                  )}
+                </button>
 
                 <div className="min-w-0 flex-1">
                   <h3 className="font-bold">{result.title || 'Media'}</h3>
@@ -712,7 +881,7 @@ export default function App() {
             Supported Platforms
           </h2>
 
-          <div className="mt-6 grid grid-cols-2 gap-4 md:grid-cols-5">
+          <div className="mt-6 grid grid-cols-2 gap-4 md:grid-cols-3 lg:grid-cols-6">
             {PLATFORMS.map((item) => {
               const PlatformIcon = item.icon
 
@@ -720,7 +889,9 @@ export default function App() {
                 <button
                   type="button"
                   key={item.id}
-                  onClick={() => inputRef.current?.focus()}
+                  onClick={() =>
+                    handleNavClick(item.id === 'x' ? 'X' : item.name)
+                  }
                   className="rounded-3xl border border-slate-200 bg-white p-5 text-left transition hover:-translate-y-1 hover:shadow-lg dark:border-white/10 dark:bg-white/[0.05]"
                 >
                   <div
@@ -878,7 +1049,7 @@ export default function App() {
       <footer className="mt-6 border-t border-slate-200 bg-white dark:border-white/10 dark:bg-black/20">
         <div className="mx-auto max-w-7xl px-4 py-10 sm:px-6">
           <p className="text-lg font-extrabold">
-            VideoDropper <span className="text-violet-600">Pro</span>
+            Video<span className="text-violet-600">Dropper</span>
           </p>
           <p className="mt-2 text-sm text-slate-500 dark:text-slate-400">
             Only public content that the source and rights holder authorize.
@@ -886,7 +1057,7 @@ export default function App() {
         </div>
 
         <div className="border-t border-slate-200 py-4 text-center text-xs text-slate-400 dark:border-white/10">
-          © 2026 VideoDropper Pro
+          © 2026 VideoDropper
           © AK-Kahar ji
         </div>
       </footer>

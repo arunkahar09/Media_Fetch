@@ -19,6 +19,7 @@ import {
   Users,
 } from 'lucide-react'
 import PlatformDownloadCard from './components/PlatformDownloadCard'
+import { PrivacyPolicyPage, TermsOfServicePage } from './components/LegalPages'
 
 function Instagram({ size = 20 }) {
   return (
@@ -280,11 +281,32 @@ function detectPlatform(value) {
   }
 }
 
-function getInitialPageFromHash() {
+const PAGE_PATH_ALIASES = {
+  '': 'home',
+  '/': 'home',
+  home: 'home',
+  instagram: 'instagram',
+  youtube: 'youtube',
+  facebook: 'facebook',
+  tiktok: 'tiktok',
+  x: 'x',
+  snapchat: 'snapchat',
+  direct: 'direct',
+  about: 'about',
+  privacy: 'privacy',
+  'privacy-policy': 'privacy',
+  terms: 'terms',
+  'terms-of-service': 'terms',
+}
+
+function getInitialPageFromLocation() {
   if (typeof window === 'undefined') return 'home'
-  const raw = window.location.hash.replace(/^#/, '').toLowerCase()
-  const valid = NAV_TABS.some((t) => t.pageId === raw)
-  return valid ? raw : 'home'
+  const pathKey = window.location.pathname.replace(/^\/+|\/+$/g, '').toLowerCase()
+  if (pathKey && PAGE_PATH_ALIASES[pathKey]) {
+    return PAGE_PATH_ALIASES[pathKey]
+  }
+  const hashKey = window.location.hash.replace(/^#\/?/, '').toLowerCase()
+  return PAGE_PATH_ALIASES[hashKey] || 'home'
 }
 
 export default function App() {
@@ -296,7 +318,7 @@ export default function App() {
     }
   })
   const [mobileOpen, setMobileOpen] = useState(false)
-  const [activePage, setActivePage] = useState(getInitialPageFromHash)
+  const [activePage, setActivePage] = useState(getInitialPageFromLocation)
   const [prefillRequest, setPrefillRequest] = useState(null)
   const [toast, setToast] = useState(null)
   const [history, setHistory] = useState(() => {
@@ -332,11 +354,15 @@ export default function App() {
   }, [history])
 
   useEffect(() => {
-    const onHashChange = () => {
-      setActivePage(getInitialPageFromHash())
+    const syncLocation = () => {
+      setActivePage(getInitialPageFromLocation())
     }
-    window.addEventListener('hashchange', onHashChange)
-    return () => window.removeEventListener('hashchange', onHashChange)
+    window.addEventListener('popstate', syncLocation)
+    window.addEventListener('hashchange', syncLocation)
+    return () => {
+      window.removeEventListener('popstate', syncLocation)
+      window.removeEventListener('hashchange', syncLocation)
+    }
   }, [])
 
   useEffect(() => {
@@ -431,14 +457,19 @@ export default function App() {
     setActivePage(targetPage)
 
     if (typeof window !== 'undefined') {
-      const nextHash = targetPage === 'home' ? '' : `#${targetPage}`
-      if (window.location.hash !== nextHash) {
-        window.history.pushState(null, '', nextHash || window.location.pathname)
+      const nextPath = targetPage === 'home' ? '/' : `/${targetPage}`
+      if (window.location.pathname !== nextPath || window.location.hash) {
+        window.history.pushState(null, '', nextPath)
       }
     }
 
     if (prefillUrl) {
       setPrefillRequest({ platformId: targetPage, url: prefillUrl, seq: Date.now() })
+    }
+
+    if (targetPage === 'privacy' || targetPage === 'terms') {
+      window.scrollTo({ top: 0, behavior: 'smooth' })
+      return
     }
 
     if (targetPage === 'about') {
@@ -456,13 +487,22 @@ export default function App() {
   }, [])
 
   const selectedPlatform = PLATFORMS.find((p) => p.id === activePage) || null
+  const isLegalPage = activePage === 'privacy' || activePage === 'terms'
   const isHomeOrAbout = activePage === 'home' || activePage === 'about'
 
   useEffect(() => {
+    if (activePage === 'privacy') {
+      document.title = 'Privacy Policy - VideoDropper'
+      return
+    }
+    if (activePage === 'terms') {
+      document.title = 'Terms of Service - VideoDropper'
+      return
+    }
     document.title = selectedPlatform
       ? `${selectedPlatform.name} Downloader - VideoDropper`
       : 'VideoDropper - Free Instagram Reel, YouTube Shorts & Social Media Downloader'
-  }, [selectedPlatform])
+  }, [activePage, selectedPlatform])
 
   return (
     <div className="min-h-screen overflow-x-hidden bg-[#fbfbff] text-slate-900 transition-colors dark:bg-[#0a0a14] dark:text-white">
@@ -558,7 +598,11 @@ export default function App() {
       </header>
 
       <main className="relative mx-auto max-w-7xl px-4 sm:px-6">
-        {selectedPlatform ? (
+        {activePage === 'privacy' ? (
+          <PrivacyPolicyPage onBack={() => openPage('home')} />
+        ) : activePage === 'terms' ? (
+          <TermsOfServicePage onBack={() => openPage('home')} />
+        ) : selectedPlatform ? (
           <section className="mx-auto max-w-3xl pb-12 pt-10 sm:pt-14">
             <button
               type="button"
@@ -730,7 +774,7 @@ export default function App() {
           </>
         )}
 
-        {isHomeOrAbout && (
+        {!isLegalPage && isHomeOrAbout && (
           <>
             <section className="mx-auto max-w-5xl py-6">
               <div className="flex items-center justify-between">
@@ -878,7 +922,7 @@ export default function App() {
             <p className="mt-3 text-sm text-slate-500 dark:text-slate-400">
               Contact for sources, API, custom integrations, and support:
             </p>
-            <div className="mt-3 text-sm">
+            <div className="mt-4 flex flex-wrap gap-4 text-sm font-medium text-slate-600 dark:text-slate-300">
               <a
                 href="mailto:arunkahar09@gmail.com"
                 className="inline-flex items-center gap-2 font-semibold text-violet-600 hover:underline dark:text-violet-400"
@@ -887,11 +931,54 @@ export default function App() {
                 arunkahar09@gmail.com
               </a>
             </div>
+            <div className="mt-4 flex flex-wrap gap-4 text-xs font-semibold text-slate-500 dark:text-slate-400">
+              <a
+                href="/privacy"
+                onClick={(event) => {
+                  event.preventDefault()
+                  openPage('privacy')
+                }}
+                className="transition hover:text-violet-600 dark:hover:text-violet-400"
+              >
+                Privacy Policy
+              </a>
+              <a
+                href="/terms"
+                onClick={(event) => {
+                  event.preventDefault()
+                  openPage('terms')
+                }}
+                className="transition hover:text-violet-600 dark:hover:text-violet-400"
+              >
+                Terms of Service
+              </a>
+            </div>
           </div>
         </div>
 
         <div className="border-t border-slate-200 py-4 text-center text-xs text-slate-500 dark:border-white/10 dark:text-slate-400">
-          © 2026 VideoDropper • Developed by Arun Kahar (AK-Kahar ji) • All rights reserved
+          © 2026 VideoDropper • Developed by Arun Kahar (AK-Kahar ji) •{' '}
+          <a
+            href="/privacy"
+            onClick={(event) => {
+              event.preventDefault()
+              openPage('privacy')
+            }}
+            className="hover:underline"
+          >
+            Privacy
+          </a>{' '}
+          •{' '}
+          <a
+            href="/terms"
+            onClick={(event) => {
+              event.preventDefault()
+              openPage('terms')
+            }}
+            className="hover:underline"
+          >
+            Terms
+          </a>
         </div>
       </footer>
 

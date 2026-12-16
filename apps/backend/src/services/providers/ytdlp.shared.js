@@ -642,9 +642,8 @@ async function inspectPublicPageFallback(url, platform) {
 
 function mapYtDlpError(error) {
   if (error?.code === 'ENOENT') {
-    const err = new Error(
-      'yt-dlp is not installed on the server. Install it (Windows: winget install yt-dlp.yt-dlp) and restart the backend.',
-    )
+    console.error('yt-dlp binary not found (ENOENT). Install yt-dlp on the server.')
+    const err = new Error('Media service is temporarily unavailable. Please try again later.')
     err.status = 503
     return err
   }
@@ -662,16 +661,20 @@ function mapYtDlpError(error) {
   console.error('yt-dlp error:', stderr)
 
   if (/ffmpeg is not installed|ffprobe and ffmpeg not found/i.test(stderr)) {
+    console.error('ffmpeg binary not found on the server.')
     const err = new Error(
-      'ffmpeg is required on the server to merge HD video/audio or convert MP3. Install it (Windows: winget install Gyan.FFmpeg) and restart.',
+      'Media processing service is temporarily unavailable for this format. Please try another format or try again later.',
     )
     err.status = 503
     return err
   }
 
   if (/confirm you.?re not a bot|not a bot|too many requests|rate.?limit|http error 429/i.test(stderr)) {
+    console.error(
+      'Platform rate-limited or bot-checked this server IP. Configure YTDLP_COOKIES_BASE64 or YTDLP_PROXY on the server.',
+    )
     const err = new Error(
-      'Platform blocked this server IP (bot check / rate limit). Run locally or configure YTDLP_COOKIES_BASE64 / YTDLP_PROXY on the server.',
+      'This platform is temporarily rate-limiting automated requests from our server. Please try again later.',
     )
     err.status = 503
     return err
@@ -847,9 +850,8 @@ async function scaleVideoWithFfmpeg(inputSource, targetHeight, outputPath) {
     )
   } catch (error) {
     if (error?.code === 'ENOENT') {
-      const err = new Error(
-        'ffmpeg is required on the server to downgrade video quality. Install it (Windows: winget install Gyan.FFmpeg) and restart.',
-      )
+      console.error('ffmpeg binary missing during quality conversion (Windows: winget install Gyan.FFmpeg).')
+      const err = new Error('Video quality conversion is temporarily unavailable on the server. Please try the original quality.')
       err.status = 503
       throw err
     }
@@ -882,9 +884,8 @@ async function muxDirectStreamsWithFfmpeg(videoPath, audioPath, outputPath) {
     )
   } catch (error) {
     if (error?.code === 'ENOENT') {
-      const err = new Error(
-        'ffmpeg is required on the server to merge HD video/audio. Install it (Windows: winget install Gyan.FFmpeg) and restart.',
-      )
+      console.error('ffmpeg binary missing during HD muxing (Windows: winget install Gyan.FFmpeg).')
+      const err = new Error('HD video and audio merging is temporarily unavailable on the server. Please try another format.')
       err.status = 503
       throw err
     }

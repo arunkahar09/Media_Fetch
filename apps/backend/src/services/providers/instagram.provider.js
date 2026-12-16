@@ -228,13 +228,13 @@ async function inspectPublicProfile(username) {
           url: profileUrl,
         },
         items: [],
-        note: 'Instagram limited full post grid from this server IP (rate limit / login check). Profile info is shown above — paste an individual Reel or Post link to download media.',
+        note: 'Full profile post browsing is temporarily limited by Instagram. Public profile info is shown above — paste an individual Reel or Post link to download media.',
       }
     }
   }
 
   const blockedErr = new Error(
-    `Instagram blocked profile fetching for "@${username}" from this server IP (login required). Paste an individual Reel or Post link instead, or run locally.`,
+    `Instagram profile browsing for "@${username}" requires login or is temporarily rate-limited. Please paste an individual public Reel or Post link instead.`,
   )
   blockedErr.status = 503
   throw blockedErr

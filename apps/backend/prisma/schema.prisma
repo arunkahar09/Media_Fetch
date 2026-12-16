@@ -31,3 +31,13 @@ model MediaFormat {
 
   @@map("media_formats")
 }
+
+model Visitor {
+  id         Int      @id @default(autoincrement())
+  visitorId  String   @unique @map("visitor_id") @db.VarChar(64)
+  visitCount Int      @default(1) @map("visit_count")
+  firstSeen  DateTime @default(now()) @map("first_seen")
+  lastSeen   DateTime @default(now()) @updatedAt @map("last_seen")
+
+  @@map("visitors")
+}

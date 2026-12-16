@@ -4,6 +4,7 @@ const rateLimit = require('express-rate-limit')
 const { RedisStore } = require('rate-limit-redis')
 const redis = require('./lib/redis')
 const mediaRoutes = require('./routes/media.routes')
+const analyticsRoutes = require('./routes/analytics.routes')
 const { notFoundHandler, errorHandler } = require('./middleware/errorHandler')
 
 const app = express()
@@ -43,6 +44,7 @@ app.get('/api/health', (_req, res) => {
 })
 
 app.use('/api/media', apiLimiter, mediaRoutes)
+app.use('/api/analytics', apiLimiter, analyticsRoutes)
 
 app.use(notFoundHandler)
 app.use(errorHandler)

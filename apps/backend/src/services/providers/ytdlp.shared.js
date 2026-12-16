@@ -13,6 +13,8 @@ const BROWSER_USER_AGENT =
   'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36'
 const ANDROID_VR_USER_AGENT =
   'com.google.android.apps.youtube.vr.oculus/1.57.29 (Linux; U; Android 12L; eureka-user Build/SQ3A.220605.009.A1) gzip'
+const IOS_YOUTUBE_USER_AGENT =
+  'com.google.ios.youtube/19.45.4 (iPhone16,2; U; CPU iOS 18_1_0 like Mac OS X;)'
 
 const CHUNK_SIZE_BYTES = 8 * 1024 * 1024
 const DOWNGRADE_QUALITY_TIERS = [480, 360, 220, 144, 80]
@@ -221,9 +223,12 @@ function isHttpUrl(value) {
 }
 
 function getStreamHeaders(mediaUrl, extraHeaders = {}) {
-  const userAgent = /c=ANDROID_VR/i.test(String(mediaUrl || ''))
+  const urlStr = String(mediaUrl || '')
+  const userAgent = /c=ANDROID_VR/i.test(urlStr)
     ? ANDROID_VR_USER_AGENT
-    : BROWSER_USER_AGENT
+    : /c=IOS/i.test(urlStr)
+      ? IOS_YOUTUBE_USER_AGENT
+      : BROWSER_USER_AGENT
   return {
     'User-Agent': userAgent,
     Accept: '*/*',
@@ -329,12 +334,30 @@ function unescapeEmbeddedUrl(rawUrl) {
 
 function decodeHtmlEntities(text) {
   return String(text || '')
-    .replace(/&amp;/g, '&')
-    .replace(/&quot;/g, '"')
-    .replace(/&#39;/g, "'")
-    .replace(/&#x27;/gi, "'")
-    .replace(/&lt;/g, '<')
-    .replace(/&gt;/g, '>')
+    .replace(/&amp;/gi, '&')
+    .replace(/&quot;/gi, '"')
+    .replace(/&#39;|&apos;|&#x27;/gi, "'")
+    .replace(/&lt;/gi, '<')
+    .replace(/&gt;/gi, '>')
+    .replace(/&nbsp;/gi, ' ')
+    .replace(/&#(\d+);/g, (_m, dec) => {
+      const code = Number(dec)
+      if (!Number.isInteger(code) || code < 0 || code > 0x10ffff) return ''
+      try {
+        return String.fromCodePoint(code)
+      } catch {
+        return ''
+      }
+    })
+    .replace(/&#x([0-9a-f]+);/gi, (_m, hex) => {
+      const code = parseInt(hex, 16)
+      if (!Number.isInteger(code) || code < 0 || code > 0x10ffff) return ''
+      try {
+        return String.fromCodePoint(code)
+      } catch {
+        return ''
+      }
+    })
 }
 
 function extractMetaContent(html, property) {

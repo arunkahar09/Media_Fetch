@@ -46,63 +46,91 @@ function mapInnerTubeFormat(f) {
   }
 }
 
+const INNERTUBE_CLIENTS = [
+  {
+    userAgent:
+      'com.google.android.apps.youtube.vr.oculus/1.57.29 (Linux; U; Android 12L; eureka-user Build/SQ3A.220605.009.A1) gzip',
+    contextClient: {
+      clientName: 'ANDROID_VR',
+      clientVersion: '1.57.29',
+      androidSdkVersion: 32,
+      hl: 'en',
+      gl: 'US',
+    },
+  },
+  {
+    userAgent:
+      'com.google.ios.youtube/19.45.4 (iPhone16,2; U; CPU iOS 18_1_0 like Mac OS X;)',
+    contextClient: {
+      clientName: 'IOS',
+      clientVersion: '19.45.4',
+      deviceMake: 'Apple',
+      deviceModel: 'iPhone16,2',
+      hl: 'en',
+      gl: 'US',
+    },
+  },
+]
+
 async function inspectViaInnerTube(url) {
   const videoId = extractYouTubeVideoId(url)
   if (!videoId) return null
 
-  const response = await fetch('https://www.youtube.com/youtubei/v1/player?prettyPrint=false', {
-    method: 'POST',
-    headers: {
-      'Content-Type': 'application/json',
-      'User-Agent': 'com.google.android.apps.youtube.vr.oculus/1.57.29 (Linux; U; Android 12L; eureka-user Build/SQ3A.220605.009.A1) gzip',
-    },
-    body: JSON.stringify({
-      videoId,
-      context: {
-        client: {
-          clientName: 'ANDROID_VR',
-          clientVersion: '1.57.29',
-          androidSdkVersion: 32,
-          hl: 'en',
-          gl: 'US',
+  for (const clientCfg of INNERTUBE_CLIENTS) {
+    const response = await fetch(
+      'https://www.youtube.com/youtubei/v1/player?prettyPrint=false',
+      {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'User-Agent': clientCfg.userAgent,
         },
+        body: JSON.stringify({
+          videoId,
+          context: { client: clientCfg.contextClient },
+          contentCheckOk: true,
+          racyCheckOk: true,
+        }),
+        signal: AbortSignal.timeout(4500),
       },
-      contentCheckOk: true,
-      racyCheckOk: true,
-    }),
-    signal: AbortSignal.timeout(5500),
-  })
+    ).catch(() => null)
 
-  if (!response.ok) return null
-  const data = await response.json().catch(() => null)
-  if (data?.playabilityStatus?.status !== 'OK') return null
+    if (!response || !response.ok) continue
+    const data = await response.json().catch(() => null)
+    if (data?.playabilityStatus?.status !== 'OK') continue
 
-  const rawStreams = [
-    ...(Array.isArray(data?.streamingData?.formats) ? data.streamingData.formats : []),
-    ...(Array.isArray(data?.streamingData?.adaptiveFormats) ? data.streamingData.adaptiveFormats : []),
-  ].filter((f) => isHttpUrl(f?.url))
+    const rawStreams = [
+      ...(Array.isArray(data?.streamingData?.formats) ? data.streamingData.formats : []),
+      ...(Array.isArray(data?.streamingData?.adaptiveFormats)
+        ? data.streamingData.adaptiveFormats
+        : []),
+    ].filter((f) => isHttpUrl(f?.url))
 
-  if (rawStreams.length === 0) return null
+    if (rawStreams.length === 0) continue
 
-  const thumbs = data?.videoDetails?.thumbnail?.thumbnails || []
-  const bestThumb = thumbs[thumbs.length - 1]?.url || `https://i.ytimg.com/vi/${videoId}/hqdefault.jpg`
+    const thumbs = data?.videoDetails?.thumbnail?.thumbnails || []
+    const bestThumb =
+      thumbs[thumbs.length - 1]?.url || `https://i.ytimg.com/vi/${videoId}/hqdefault.jpg`
 
-  const syntheticInfo = {
-    title: data?.videoDetails?.title || 'YouTube Video',
-    thumbnail: isHttpUrl(bestThumb) ? bestThumb : '',
-    formats: rawStreams.map(mapInnerTubeFormat),
+    const syntheticInfo = {
+      title: data?.videoDetails?.title || 'YouTube Video',
+      thumbnail: isHttpUrl(bestThumb) ? bestThumb : '',
+      formats: rawStreams.map(mapInnerTubeFormat),
+    }
+
+    const formats = extractFormats(syntheticInfo)
+    if (formats.length === 0) continue
+
+    return {
+      title: String(syntheticInfo.title).trim().slice(0, 180) || 'YouTube Video',
+      thumbnail: syntheticInfo.thumbnail,
+      type: formats[0]?.label === 'M4A' || formats[0]?.label === 'MP3' ? 'audio' : 'video',
+      platform: 'YouTube',
+      formats,
+    }
   }
 
-  const formats = extractFormats(syntheticInfo)
-  if (formats.length === 0) return null
-
-  return {
-    title: String(syntheticInfo.title).trim().slice(0, 180) || 'YouTube Video',
-    thumbnail: syntheticInfo.thumbnail,
-    type: formats[0]?.label === 'M4A' || formats[0]?.label === 'MP3' ? 'audio' : 'video',
-    platform: 'YouTube',
-    formats,
-  }
+  return null
 }
 
 async function inspect(url, platform) {

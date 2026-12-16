@@ -13,6 +13,18 @@ function extractShortcode(url) {
   return match ? match[1] : ''
 }
 
+function isProfileUrl(url) {
+  try {
+    const pathname = new URL(url).pathname.replace(/\/+$/, '') || '/'
+    if (pathname === '/') return true
+    if (/^\/(?:p|reel|reels|tv|stories|share)\//i.test(pathname)) return false
+    if (/^\/[^/]+\/(?:p|reel|tv)\//i.test(pathname)) return false
+    return /^\/[A-Za-z0-9._]+(?:\/(?:reels|tagged|channel))?$/i.test(pathname)
+  } catch {
+    return false
+  }
+}
+
 async function resolveShareUrl(url) {
   if (!/instagram\.com\/share\//i.test(url)) return url
   try {
@@ -35,32 +47,18 @@ function collectMatches(text, regex) {
   let match
   while ((match = regex.exec(text)) !== null) {
     const cleaned = unescapeEmbeddedUrl(match[1])
-    if (isHttpUrl(cleaned) && !out.includes(cleaned)) {
+    if (
+      isHttpUrl(cleaned) &&
+      !/s150x150|profile_pic|static\.cdninstagram\.com/i.test(cleaned) &&
+      !out.includes(cleaned)
+    ) {
       out.push(cleaned)
     }
   }
   return out
 }
 
-async function inspectViaEmbed(canonicalUrl) {
-  const shortcode = extractShortcode(canonicalUrl)
-  if (!shortcode) return null
-
-  const embedUrl = `https://www.instagram.com/p/${shortcode}/embed/captioned/`
-  const response = await fetch(embedUrl, {
-    headers: {
-      'User-Agent': BROWSER_USER_AGENT,
-      Accept: 'text/html,application/xhtml+xml',
-      'Accept-Language': 'en-US,en;q=0.9',
-      Referer: 'https://www.instagram.com/',
-    },
-    signal: AbortSignal.timeout(5500),
-  })
-
-  if (!response.ok) return null
-  const html = await response.text()
-
-  // Extract combined H.264 MP4 stream(s) (Instagram embed serves video+audio together)
+function extractEmbedMedia(html) {
   const videoUrls = [
     ...collectMatches(html, /"video_url"\s*:\s*"([^"]+)"/g),
     ...collectMatches(html, /<video[^>]+src=["']([^"']+)["']/gi),
@@ -70,9 +68,69 @@ async function inspectViaEmbed(canonicalUrl) {
     ...collectMatches(html, /"display_url"\s*:\s*"([^"]+)"/g),
     ...collectMatches(html, /"thumbnail_src"\s*:\s*"([^"]+)"/g),
     ...collectMatches(html, /<img[^>]+class=["'][^"']*EmbeddedMediaImage[^"']*["'][^>]+src=["']([^"']+)["']/gi),
+    ...collectMatches(html, /<img[^>]+src=["']([^"']+)["'][^>]+class=["'][^"']*EmbeddedMediaImage[^"']*["']/gi),
   ]
 
-  if (videoUrls.length === 0 && displayUrls.length === 0) {
+  return { videoUrls, displayUrls }
+}
+
+async function fetchInstagramHtml(targetUrl) {
+  const response = await fetch(targetUrl, {
+    headers: {
+      'User-Agent': BROWSER_USER_AGENT,
+      Accept: 'text/html,application/xhtml+xml',
+      'Accept-Language': 'en-US,en;q=0.9',
+      Referer: 'https://www.instagram.com/',
+    },
+    redirect: 'follow',
+    signal: AbortSignal.timeout(5500),
+  })
+  if (!response.ok) return ''
+  return response.text()
+}
+
+async function inspectViaEmbed(canonicalUrl) {
+  const shortcode = extractShortcode(canonicalUrl)
+  if (!shortcode) return null
+
+  const candidatePages = [
+    `https://www.instagram.com/p/${shortcode}/embed/captioned/`,
+    `https://www.instagram.com/p/${shortcode}/embed/`,
+  ]
+
+  let html = ''
+  let media = { videoUrls: [], displayUrls: [] }
+
+  for (const pageUrl of candidatePages) {
+    html = await fetchInstagramHtml(pageUrl).catch(() => '')
+    if (!html) continue
+    media = extractEmbedMedia(html)
+    if (media.videoUrls.length > 0 || media.displayUrls.length > 0) {
+      break
+    }
+  }
+
+  // Fallback to public OG tags on the post page if embeds returned nothing
+  if (media.videoUrls.length === 0 && media.displayUrls.length === 0) {
+    const postHtml = await fetchInstagramHtml(canonicalUrl).catch(() => '')
+    if (postHtml) {
+      const ogVideo =
+        extractMetaContent(postHtml, 'og:video:secure_url') ||
+        extractMetaContent(postHtml, 'og:video')
+      const ogImage =
+        extractMetaContent(postHtml, 'og:image:secure_url') ||
+        extractMetaContent(postHtml, 'og:image')
+      if (isHttpUrl(ogVideo) && !/\/embed\//i.test(ogVideo)) {
+        media.videoUrls.push(ogVideo)
+      }
+      if (isHttpUrl(ogImage) && !/s150x150|static\.cdninstagram\.com/i.test(ogImage)) {
+        media.displayUrls.push(ogImage)
+      }
+      if (!html) html = postHtml
+    }
+  }
+
+  if (media.videoUrls.length === 0 && media.displayUrls.length === 0) {
     return null
   }
 
@@ -101,8 +159,8 @@ async function inspectViaEmbed(canonicalUrl) {
     if (ogTitle) title = ogTitle.slice(0, 180)
   }
 
-  const thumbnail = displayUrls[0] || ''
-  const primaryVideo = videoUrls[0] || ''
+  const thumbnail = media.displayUrls[0] || ''
+  const primaryVideo = media.videoUrls[0] || ''
 
   const videoEntries = primaryVideo
     ? [{ height, label: 'MP4', quality: `${height}p`, url: primaryVideo }]
@@ -110,7 +168,7 @@ async function inspectViaEmbed(canonicalUrl) {
 
   const formats = buildFormatList(videoEntries, {
     thumbnail,
-    extraImages: displayUrls,
+    extraImages: media.displayUrls,
     scaleDirectUrl: primaryVideo,
     allowScale: Boolean(primaryVideo),
   })
@@ -128,6 +186,14 @@ async function inspectViaEmbed(canonicalUrl) {
 
 async function inspect(url, platform) {
   const canonicalUrl = await resolveShareUrl(url)
+
+  if (isProfileUrl(canonicalUrl)) {
+    const err = new Error(
+      'Instagram profile links cannot be fetched directly. Please paste an individual Reel, Video, or Post link (e.g. instagram.com/reel/... or instagram.com/p/...).',
+    )
+    err.status = 400
+    throw err
+  }
 
   try {
     const embedData = await inspectViaEmbed(canonicalUrl)

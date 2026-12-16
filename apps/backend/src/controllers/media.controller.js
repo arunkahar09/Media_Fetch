@@ -7,7 +7,7 @@ const prisma = require('../lib/prisma')
 const redis = require('../lib/redis')
 const { detectPlatform } = require('../services/platform.service')
 const { inspectMedia, downloadWithYtDlp } = require('../services/media.service')
-const { CHUNK_SIZE_BYTES, getStreamHeaders } = require('../services/providers/ytdlp.shared')
+const { CHUNK_SIZE_BYTES, decodeHtmlEntities, getStreamHeaders } = require('../services/providers/ytdlp.shared')
 const { TEMP_DIR, ensureTempDir, removeFileSafe } = require('../utils/cleanup')
 
 const INSPECT_CACHE_TTL_MS = 10 * 60 * 1000
@@ -17,7 +17,7 @@ const inFlightInspects = new Map()
 async function getCachedInspect(url) {
   if (redis && redis.status === 'ready') {
     try {
-      const cached = await redis.get(`inspect:v5:${url}`)
+      const cached = await redis.get(`inspect:v6:${url}`)
       if (cached) return JSON.parse(cached)
     } catch {
       // Ignore cache read errors
@@ -35,7 +35,7 @@ async function getCachedInspect(url) {
 async function setCachedInspect(url, data) {
   if (redis && redis.status === 'ready') {
     try {
-      await redis.set(`inspect:v5:${url}`, JSON.stringify(data), 'EX', 600)
+      await redis.set(`inspect:v6:${url}`, JSON.stringify(data), 'EX', 600)
       return
     } catch {
       // Ignore cache write errors
@@ -127,7 +127,8 @@ const EXT_MAP = {
 }
 
 function buildContentDisposition(title, fallbackId, ext, dispositionType = 'attachment') {
-  const cleaned = String(title || '')
+  const decoded = decodeHtmlEntities(title || '')
+  const cleaned = decoded
     .replace(/[<>:"/\\|?*\x00-\x1F]/g, ' ')
     .replace(/\s+/g, ' ')
     .trim()

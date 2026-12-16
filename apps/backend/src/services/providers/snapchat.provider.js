@@ -33,6 +33,16 @@ function findFirstVideoUrl(obj, depth = 0) {
   return ''
 }
 
+function isProfileUrl(url) {
+  try {
+    const pathname = new URL(url).pathname.replace(/\/+$/, '') || '/'
+    if (/\/spotlight\//i.test(pathname) || /\/p\//i.test(pathname)) return false
+    return /^\/(?:add|@)[^/]+$/i.test(pathname)
+  } catch {
+    return false
+  }
+}
+
 async function inspectViaPage(url) {
   const response = await fetch(url, {
     headers: {
@@ -65,6 +75,14 @@ async function inspectViaPage(url) {
     if (isHttpUrl(ogVideo) && !/\/embed\//i.test(ogVideo)) {
       videoUrl = ogVideo
     }
+  }
+
+  if (!videoUrl && isProfileUrl(url)) {
+    const err = new Error(
+      'Snapchat profile links do not expose videos. Please paste a direct Spotlight link (snapchat.com/spotlight/...).',
+    )
+    err.status = 400
+    throw err
   }
 
   const ogImage =
@@ -102,7 +120,8 @@ async function inspect(url, platform) {
   try {
     const fastData = await inspectViaPage(url)
     if (fastData) return fastData
-  } catch {
+  } catch (err) {
+    if (err?.status) throw err
     // Fall back to yt-dlp below if Snapchat blocks or obscures page JSON
   }
 

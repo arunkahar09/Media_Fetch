@@ -100,6 +100,10 @@ const API_ENDPOINT = import.meta.env.VITE_MEDIA_API || ''
 const ANALYTICS_BASE = API_ENDPOINT
   ? API_ENDPOINT.replace(/\/media\/inspect\/?$/, '/analytics')
   : ''
+const IS_LOCAL_HOST =
+  import.meta.env.DEV ||
+  (typeof window !== 'undefined' &&
+    ['localhost', '127.0.0.1'].includes(window.location.hostname))
 
 function readCookie(name) {
   if (typeof document === 'undefined') return ''
@@ -368,10 +372,12 @@ export default function App() {
           const data = await res.json().catch(() => null)
           if (res.ok && data) {
             sessionStorage.setItem('vd_visit_sent', '1')
-            setVisitorStats(data)
+            if (IS_LOCAL_HOST) setVisitorStats(data)
             return
           }
         }
+
+        if (!IS_LOCAL_HOST) return
 
         const statsRes = await fetch(`${ANALYTICS_BASE}/stats`, {
           signal: controller.signal,
@@ -826,7 +832,7 @@ export default function App() {
             <p className="mt-3 text-sm leading-relaxed text-slate-500 dark:text-slate-400">
               Fast, clean media downloader with dedicated platform pages. Only public content authorized by the source and rights holder.
             </p>
-            {visitorStats && (
+            {IS_LOCAL_HOST && visitorStats && (
               <div className="mt-4 inline-flex flex-wrap items-center gap-3 rounded-2xl border border-slate-200 bg-slate-50 px-3.5 py-2 text-xs font-semibold text-slate-700 dark:border-white/10 dark:bg-white/5 dark:text-slate-200">
                 <span className="inline-flex items-center gap-1.5 text-violet-600 dark:text-violet-400">
                   <Users size={14} />

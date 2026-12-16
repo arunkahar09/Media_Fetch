@@ -3,6 +3,8 @@ const {
   isHttpUrl,
   buildFormatList,
   inspectWithYtDlp,
+  inspectPlaylistWithYtDlp,
+  getPlatformCookieHeader,
 } = require('./ytdlp.shared')
 
 function extractTweetId(url) {
@@ -21,7 +23,14 @@ function extractXUsername(url) {
   }
 }
 
-async function inspectXProfile(username) {
+async function inspectXProfile(username, platform, options = {}) {
+  if ((options.offset || 0) > 0) {
+    return inspectPlaylistWithYtDlp(
+      `https://x.com/${encodeURIComponent(username)}/media`,
+      platform,
+      options,
+    )
+  }
   const profileUrl = `https://x.com/${encodeURIComponent(username)}`
   const endpoint = `https://syndication.twimg.com/srv/timeline-profile/screen-name/${encodeURIComponent(username)}`
 
@@ -45,7 +54,7 @@ async function inspectXProfile(username) {
         const items = entries
           .map((e) => e?.content?.tweet)
           .filter((t) => t?.id_str && (t?.extended_entities?.media?.length || t?.entities?.media?.length))
-          .slice(0, 12)
+          .slice(options.offset || 0, (options.offset || 0) + (options.limit || 24) + 1)
           .map((t) => {
             const mediaList = t.extended_entities?.media || t.entities?.media || []
             const firstMedia = mediaList[0] || {}
@@ -76,7 +85,13 @@ async function inspectXProfile(username) {
               postsCount: items.length,
               url: profileUrl,
             },
-            items,
+            items: items.slice(0, options.limit || 24),
+            pagination: {
+              offset: options.offset || 0,
+              limit: options.limit || 24,
+              hasMore: items.length > (options.limit || 24),
+              nextOffset: items.length > (options.limit || 24) ? (options.offset || 0) + (options.limit || 24) : null,
+            },
             note:
               items.length === 0
                 ? 'No recent public media posts returned for this X profile.'
@@ -89,11 +104,7 @@ async function inspectXProfile(username) {
     // Fall through to honest error below
   }
 
-  const err = new Error(
-    `Could not load public X timeline for "@${username}". Paste an individual X post/status link instead.`,
-  )
-  err.status = 502
-  throw err
+  return inspectPlaylistWithYtDlp(profileUrl, platform, options)
 }
 
 function buildSyndicationToken(tweetId) {
@@ -156,13 +167,13 @@ async function inspectViaSyndication(url) {
     for (const v of mp4Variants) {
       const mediaUrl = v.url || v.src
       if (!primaryVideoUrl) primaryVideoUrl = mediaUrl
-      const h = inferHeightFromVariantUrl(mediaUrl) || (videoEntries.length === 0 ? 720 : 360)
+      const h = inferHeightFromVariantUrl(mediaUrl)
       if (seenHeights.has(h)) continue
       seenHeights.add(h)
       videoEntries.push({
         height: h,
         label: 'MP4',
-        quality: `${h}p`,
+        quality: h > 0 ? `${h}p` : 'Original',
         url: mediaUrl,
       })
     }
@@ -190,10 +201,10 @@ async function inspectViaSyndication(url) {
   }
 }
 
-async function inspect(url, platform) {
+async function inspect(url, platform, options = {}) {
   const username = extractXUsername(url)
   if (username) {
-    return inspectXProfile(username)
+    return inspectXProfile(username, platform, options)
   }
 
   try {

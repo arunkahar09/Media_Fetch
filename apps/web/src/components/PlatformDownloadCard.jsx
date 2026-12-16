@@ -124,12 +124,12 @@ export default function PlatformDownloadCard({
     const audioLabels = new Set(['MP3', 'M4A', 'OGG', 'WAV'])
 
     const directVideo = formats.find(
-      (f) => videoLabels.has(f.label) && /^https?:\/\//i.test(f.url || ''),
+      (f) => videoLabels.has(f.label) && f.direct,
     )
     if (directVideo) return { ...directVideo, kind: 'video' }
 
     const anyVideo = formats.find(
-      (f) => videoLabels.has(f.label) && !String(f.url || '').startsWith('ytdlp-scale://'),
+      (f) => videoLabels.has(f.label) && !/^(80|144|240|360|480|540|720|1080|1440|2160)p$/.test(f.quality || ''),
     )
     if (anyVideo) return { ...anyVideo, kind: 'video' }
 
@@ -174,14 +174,16 @@ export default function PlatformDownloadCard({
   }
 
   const runInspect = async (targetInput, options = {}) => {
-    const { keepProfile = false } = options
+    const { keepProfile = false, offset = 0, appendProfile = false } = options
     if (loading) return
 
     const targetUrl = normalizeInputToUrl(targetInput, platform.id)
     setError('')
     setMismatchPlatform(null)
-    setResult(null)
-    setSelectedFormat(null)
+    if (!appendProfile) {
+      setResult(null)
+      setSelectedFormat(null)
+    }
     setPreviewOpen(false)
     setPreviewError(false)
     if (!keepProfile) {
@@ -243,7 +245,7 @@ export default function PlatformDownloadCard({
       const response = await fetch(apiEndpoint, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ url: targetUrl }),
+        body: JSON.stringify({ url: targetUrl, offset, limit: 24 }),
         signal: controller.signal,
       })
 
@@ -254,9 +256,38 @@ export default function PlatformDownloadCard({
         )
       }
 
-      if (data?.kind === 'profile') {
-        setProfileResult(data)
-        showToast(`${data.profile?.name || detected.name} profile loaded`)
+      if (data?.kind === 'profile' || data?.kind === 'collection') {
+        const normalized =
+          data.kind === 'collection'
+            ? {
+                ...data,
+                profile: {
+                  name: data.title || `${detected.name} Media`,
+                  username: '',
+                  bio: `${data.items?.length || 0} media items in this post`,
+                  avatar: data.thumbnail || '',
+                  url: targetUrl,
+                },
+              }
+            : data
+        setProfileResult((previous) =>
+          appendProfile && previous
+            ? {
+                ...normalized,
+                items: [
+                  ...(previous.items || []),
+                  ...(normalized.items || []).filter(
+                    (item) => !(previous.items || []).some((old) => old.id === item.id && old.url === item.url),
+                  ),
+                ],
+              }
+            : normalized,
+        )
+        showToast(
+          appendProfile
+            ? 'More posts loaded'
+            : `${normalized.profile?.name || detected.name} loaded`,
+        )
         return
       }
 
@@ -580,7 +611,7 @@ export default function PlatformDownloadCard({
                 <button
                   type="button"
                   onClick={downloadSelected}
-                  disabled={!selectedFormat?.url}
+                  disabled={!selectedFormat?.id}
                   className="flex flex-1 items-center justify-center gap-2 rounded-xl bg-slate-900 py-2.5 text-sm font-bold text-white disabled:opacity-60 dark:bg-white dark:text-slate-900"
                 >
                   <Download size={16} />
@@ -714,7 +745,19 @@ export default function PlatformDownloadCard({
                         <button
                           type="button"
                           disabled={loading}
-                          onClick={() => runInspect(item.url, { keepProfile: true })}
+                          onClick={() => {
+                            if (item.formats?.length) {
+                              setResult({
+                                title: item.title,
+                                thumbnail: item.thumbnail,
+                                formats: item.formats,
+                              })
+                              setSelectedFormat(item.formats[0])
+                              setActiveItemUrl(item.url)
+                            } else {
+                              runInspect(item.url, { keepProfile: true })
+                            }
+                          }}
                           className={`mt-2.5 flex w-full items-center justify-center gap-1.5 rounded-xl bg-gradient-to-r ${platform.grad} px-3 py-2 text-xs font-bold text-white transition hover:opacity-95 disabled:opacity-60`}
                         >
                           {isItemLoading ? (
@@ -734,6 +777,23 @@ export default function PlatformDownloadCard({
                   )
                 })}
               </div>
+              {profileResult.pagination?.hasMore && (
+                <button
+                  type="button"
+                  disabled={loading}
+                  onClick={() =>
+                    runInspect(profileResult.profile?.url || url, {
+                      keepProfile: true,
+                      appendProfile: true,
+                      offset: profileResult.pagination.nextOffset || profileResult.items.length,
+                    })
+                  }
+                  className="mt-4 flex w-full items-center justify-center gap-2 rounded-xl border border-violet-200 bg-white px-4 py-3 text-sm font-bold text-violet-700 transition hover:bg-violet-50 disabled:opacity-60 dark:border-white/10 dark:bg-white/5 dark:text-violet-300"
+                >
+                  {loading ? <Loader2 size={16} className="animate-spin" /> : null}
+                  Load more posts
+                </button>
+              )}
             </div>
           )}
         </div>

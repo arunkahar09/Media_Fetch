@@ -146,9 +146,9 @@ async function inspectViaInnerTube(url) {
   return null
 }
 
-async function inspect(url, platform) {
+async function inspect(url, platform, options = {}) {
   if (isYouTubeChannelOrPlaylist(url)) {
-    return inspectPlaylistWithYtDlp(url, platform, 12)
+    return inspectPlaylistWithYtDlp(url, platform, options)
   }
 
   try {

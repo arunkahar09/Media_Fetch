@@ -5,6 +5,9 @@ const {
   extractMetaContent,
   buildFormatList,
   inspectWithYtDlp,
+  inspectPlaylistWithYtDlp,
+  getPlatformCookieHeader,
+  probeMediaDimensions,
 } = require('./ytdlp.shared')
 
 function isFacebookProfileUrl(url) {
@@ -19,13 +22,16 @@ function isFacebookProfileUrl(url) {
   }
 }
 
-async function inspectViaHtml(url) {
+async function inspectViaHtml(url, options = {}) {
   const response = await fetch(url, {
     headers: {
       'User-Agent': BROWSER_USER_AGENT,
       Accept: 'text/html,application/xhtml+xml',
       'Accept-Language': 'en-US,en;q=0.9',
       'Sec-Fetch-Mode': 'navigate',
+      ...(getPlatformCookieHeader('facebook', url)
+        ? { Cookie: getPlatformCookieHeader('facebook', url) }
+        : {}),
     },
     redirect: 'follow',
     signal: AbortSignal.timeout(5500),
@@ -67,14 +73,21 @@ async function inspectViaHtml(url) {
     'Facebook Media'
 
   const videoEntries = []
-  if (hdUrl) {
-    videoEntries.push({ height: 720, label: 'MP4', quality: '720p', url: hdUrl })
-  }
-  if (sdUrl && sdUrl !== hdUrl) {
-    videoEntries.push({ height: 480, label: 'MP4', quality: '480p', url: sdUrl })
-  }
-  if (videoEntries.length === 0 && isHttpUrl(ogVideo) && !/\/embed\//i.test(ogVideo)) {
-    videoEntries.push({ height: 720, label: 'MP4', quality: 'HD', url: ogVideo })
+  for (const [mediaUrl, fallbackQuality] of [
+    [hdUrl, 'HD'],
+    [sdUrl !== hdUrl ? sdUrl : '', 'SD'],
+    [!hdUrl && !sdUrl && isHttpUrl(ogVideo) && !/\/embed\//i.test(ogVideo) ? ogVideo : '', 'Original'],
+  ]) {
+    if (!mediaUrl) continue
+    const dims = await probeMediaDimensions(mediaUrl)
+    videoEntries.push({
+      height: dims?.shortSide || 0,
+      width: dims?.width || null,
+      codec: dims?.codec || null,
+      label: 'MP4',
+      quality: dims ? `${dims.shortSide}p (${dims.width}×${dims.height})` : fallbackQuality,
+      url: mediaUrl,
+    })
   }
 
   if (videoEntries.length === 0) {
@@ -94,6 +107,7 @@ async function inspectViaHtml(url) {
           url,
         },
         items: [],
+        pagination: { offset: options.offset || 0, limit: options.limit || 24, hasMore: false, nextOffset: null },
         note: 'Facebook does not expose full profile post lists without login. Paste an individual public Reel or Video link to download.',
       }
     }
@@ -116,10 +130,17 @@ async function inspectViaHtml(url) {
   }
 }
 
-async function inspect(url, platform) {
+async function inspect(url, platform, options = {}) {
   try {
-    const fastData = await inspectViaHtml(url)
-    if (fastData) return fastData
+    const fastData = await inspectViaHtml(url, options)
+    if (fastData && !(fastData.kind === 'profile' && fastData.items.length === 0)) return fastData
+    if (fastData?.kind === 'profile') {
+      try {
+        const playlist = await inspectPlaylistWithYtDlp(url, platform, options)
+        if (playlist.items.length) return { ...playlist, profile: { ...fastData.profile, ...playlist.profile } }
+      } catch {}
+      return fastData
+    }
   } catch {
     // Fall back to yt-dlp when Facebook requires redirect/auth extraction
   }

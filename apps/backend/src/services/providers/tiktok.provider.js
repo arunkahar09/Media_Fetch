@@ -15,7 +15,10 @@ function isTikTokProfileUrl(url) {
   }
 }
 
-async function inspectTikTokProfile(url, platform) {
+async function inspectTikTokProfile(url, platform, options = {}) {
+  if ((options.offset || 0) > 0) {
+    return inspectPlaylistWithYtDlp(url, platform, options)
+  }
   try {
     const response = await fetch(url, {
       headers: {
@@ -42,7 +45,7 @@ async function inspectTikTokProfile(url, platform) {
         }
 
         const rawItems = Array.isArray(userDetail?.itemList) ? userDetail.itemList : []
-        const items = rawItems.slice(0, 12).map((item, idx) => ({
+        const items = rawItems.slice(options.offset || 0, (options.offset || 0) + (options.limit || 24) + 1).map((item, idx) => ({
           id: String(item.id || idx + 1),
           title: String(item.desc || `TikTok Video #${idx + 1}`).slice(0, 140),
           url: `https://www.tiktok.com/@${user.uniqueId}/video/${item.id}`,
@@ -66,7 +69,19 @@ async function inspectTikTokProfile(url, platform) {
               postsCount: stats?.videoCount ?? items.length,
               url: `https://www.tiktok.com/@${user.uniqueId}`,
             },
-            items,
+            items: items.slice(0, options.limit || 24),
+            pagination: {
+              offset: options.offset || 0,
+              limit: options.limit || 24,
+              hasMore:
+                items.length > (options.limit || 24) ||
+                (stats?.videoCount || 0) > items.length,
+              nextOffset:
+                items.length > (options.limit || 24) ||
+                (stats?.videoCount || 0) > items.length
+                  ? Math.min(items.length, options.limit || 24)
+                  : null,
+            },
             note:
               items.length === 0
                 ? 'TikTok profile loaded, but recent video list was hidden to unauthenticated requests. Paste a direct TikTok video URL to download.'
@@ -79,7 +94,7 @@ async function inspectTikTokProfile(url, platform) {
     if (err?.status === 403) throw err
   }
 
-  return inspectPlaylistWithYtDlp(url, platform, 12)
+  return inspectPlaylistWithYtDlp(url, platform, options)
 }
 
 function parseJsonScript(html, id) {
@@ -139,9 +154,9 @@ async function inspectViaPageJson(url) {
       if (!mediaUrl || (h > 0 && seenHeights.has(h))) continue
       if (h > 0) seenHeights.add(h)
       videoEntries.push({
-        height: h || 720,
+        height: h || 0,
         label: 'MP4',
-        quality: h > 0 ? `${h}p` : 'HD',
+        quality: h > 0 ? `${h}p` : 'Original',
         url: mediaUrl,
       })
     }
@@ -152,9 +167,9 @@ async function inspectViaPageJson(url) {
   if (videoEntries.length === 0 && isHttpUrl(fallbackVideoUrl)) {
     const h = Math.min(Number(item.video.height || 720), Number(item.video.width || 720))
     videoEntries.push({
-      height: h || 720,
+      height: h || 0,
       label: 'MP4',
-      quality: h > 0 ? `${h}p` : 'HD',
+      quality: h > 0 ? `${h}p` : 'Original',
       url: fallbackVideoUrl,
     })
   }
@@ -185,9 +200,9 @@ async function inspectViaPageJson(url) {
   }
 }
 
-async function inspect(url, platform) {
+async function inspect(url, platform, options = {}) {
   if (isTikTokProfileUrl(url)) {
-    return inspectTikTokProfile(url, platform)
+    return inspectTikTokProfile(url, platform, options)
   }
 
   try {

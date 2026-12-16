@@ -14,28 +14,30 @@ const INSPECT_CACHE_TTL_MS = 10 * 60 * 1000
 const memoryInspectCache = new Map()
 const inFlightInspects = new Map()
 
-async function getCachedInspect(url) {
+async function getCachedInspect(url, options = {}) {
   if (redis && redis.status === 'ready') {
     try {
-      const cached = await redis.get(`inspect:v7:${url}`)
+      const cached = await redis.get(`inspect:v8:${url}:${options.offset || 0}:${options.limit || 24}`)
       if (cached) return JSON.parse(cached)
     } catch {
       // Ignore cache read errors
     }
   }
 
-  const localEntry = memoryInspectCache.get(url)
+  const cacheKey = `${url}:${options.offset || 0}:${options.limit || 24}`
+  const localEntry = memoryInspectCache.get(cacheKey)
   if (localEntry && localEntry.expiresAt > Date.now()) {
     return localEntry.data
   }
-  memoryInspectCache.delete(url)
+  memoryInspectCache.delete(cacheKey)
   return null
 }
 
-async function setCachedInspect(url, data) {
+async function setCachedInspect(url, data, options = {}) {
+  const cacheKey = `${url}:${options.offset || 0}:${options.limit || 24}`
   if (redis && redis.status === 'ready') {
     try {
-      await redis.set(`inspect:v7:${url}`, JSON.stringify(data), 'EX', 600)
+      await redis.set(`inspect:v8:${cacheKey}`, JSON.stringify(data), 'EX', 600)
       return
     } catch {
       // Ignore cache write errors
@@ -46,7 +48,7 @@ async function setCachedInspect(url, data) {
     const oldestKey = memoryInspectCache.keys().next().value
     memoryInspectCache.delete(oldestKey)
   }
-  memoryInspectCache.set(url, {
+  memoryInspectCache.set(cacheKey, {
     data,
     expiresAt: Date.now() + INSPECT_CACHE_TTL_MS,
   })
@@ -63,21 +65,61 @@ async function inspectController(req, res) {
     })
   }
 
-  let data = await getCachedInspect(url)
+  const options = req.inspectOptions || { offset: 0, limit: 24 }
+  let data = await getCachedInspect(url, options)
   if (!data) {
-    let pending = inFlightInspects.get(url)
+    const flightKey = `${url}:${options.offset}:${options.limit}`
+    let pending = inFlightInspects.get(flightKey)
     if (!pending) {
-      pending = inspectMedia(url, platform).finally(() => {
-        inFlightInspects.delete(url)
+      pending = inspectMedia(url, platform, options).finally(() => {
+        inFlightInspects.delete(flightKey)
       })
-      inFlightInspects.set(url, pending)
+      inFlightInspects.set(flightKey, pending)
     }
     data = await pending
-    await setCachedInspect(url, data)
+    await setCachedInspect(url, data, options)
   }
 
   if (data?.kind === 'profile') {
     return res.json(data)
+  }
+
+  if (data?.kind === 'collection') {
+    const items = []
+    for (const item of data.items || []) {
+      const savedItem = await prisma.mediaRequest.create({
+        data: {
+          url: item.url || url,
+          platform: platform.name,
+          title: String(item.title || data.title || 'Media').slice(0, 180),
+          thumbnail: item.thumbnail || '',
+          mediaType: item.isVideo ? 'video' : 'image',
+          formats: {
+            create: (item.formats || []).map((format) => ({
+              label: String(format.label || 'MP4').slice(0, 30),
+              quality: String(format.quality || '').slice(0, 60),
+              downloadUrl: format.url,
+            })),
+          },
+        },
+        include: { formats: true },
+      })
+      items.push({
+        ...item,
+        formats: savedItem.formats.map((f, index) => ({
+          id: f.id,
+          label: f.label,
+          quality: f.quality,
+          width: item.formats[index]?.width || null,
+          height: item.formats[index]?.height || null,
+          fps: item.formats[index]?.fps || null,
+          codec: item.formats[index]?.codec || null,
+          filesize: item.formats[index]?.filesize || null,
+          direct: Boolean(item.formats[index]?.direct),
+        })),
+      })
+    }
+    return res.json({ ...data, items })
   }
 
   const saved = await prisma.mediaRequest.create({
@@ -101,11 +143,16 @@ async function inspectController(req, res) {
   return res.json({
     ...data,
     requestId: saved.id,
-    formats: saved.formats.map((f) => ({
+    formats: saved.formats.map((f, index) => ({
       id: f.id,
       label: f.label,
       quality: f.quality,
-      url: f.downloadUrl,
+      width: data.formats[index]?.width || null,
+      height: data.formats[index]?.height || null,
+      fps: data.formats[index]?.fps || null,
+      codec: data.formats[index]?.codec || null,
+      filesize: data.formats[index]?.filesize || null,
+      direct: Boolean(data.formats[index]?.direct),
     })),
   })
 }

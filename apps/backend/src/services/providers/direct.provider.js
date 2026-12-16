@@ -1,5 +1,5 @@
 const path = require('path')
-const { BROWSER_USER_AGENT, buildFormatList, isHttpUrl } = require('./ytdlp.shared')
+const { BROWSER_USER_AGENT, buildFormatList, isHttpUrl, probeMediaDimensions } = require('./ytdlp.shared')
 
 const EXT_TO_LABEL = {
   mp4: 'MP4',
@@ -90,9 +90,17 @@ async function inspect(url, platform) {
   } else if (isAudio) {
     formats = [{ label, quality: 'Audio', url }]
   } else {
+    const dims = await probeMediaDimensions(url)
     formats = buildFormatList(
-      [{ height: 720, label, quality: 'Original', url }],
-      { scaleDirectUrl: url, allowScale: true },
+      [{
+        height: dims?.shortSide || 0,
+        width: dims?.width || null,
+        codec: dims?.codec || null,
+        label,
+        quality: dims ? `${dims.shortSide}p (${dims.width}×${dims.height})` : 'Original',
+        url,
+      }],
+      { scaleDirectUrl: url, allowScale: Boolean(dims) },
     )
   }
 

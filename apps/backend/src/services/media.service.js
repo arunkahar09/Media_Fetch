@@ -10,12 +10,12 @@ const providers = {
   snapchat: require('./providers/snapchat.provider'),
 }
 
-async function inspectMedia(url, platform) {
+async function inspectMedia(url, platform, options = {}) {
   const provider = providers[platform?.id]
   if (provider?.inspect) {
-    return provider.inspect(url, platform)
+    return provider.inspect(url, platform, options)
   }
-  return inspectWithYtDlp(url, platform)
+  return inspectWithYtDlp(url, platform, options)
 }
 
 module.exports = { inspectMedia, downloadWithYtDlp }

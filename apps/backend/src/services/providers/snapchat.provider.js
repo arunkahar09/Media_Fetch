@@ -4,6 +4,8 @@ const {
   extractMetaContent,
   buildFormatList,
   inspectWithYtDlp,
+  inspectPlaylistWithYtDlp,
+  probeMediaDimensions,
 } = require('./ytdlp.shared')
 
 function findFirstVideoUrl(obj, depth = 0) {
@@ -43,7 +45,7 @@ function isProfileUrl(url) {
   }
 }
 
-async function inspectViaPage(url) {
+async function inspectViaPage(url, options = {}) {
   const response = await fetch(url, {
     headers: {
       'User-Agent': BROWSER_USER_AGENT,
@@ -115,8 +117,16 @@ async function inspectViaPage(url) {
 
   if (!videoUrl && !isHttpUrl(ogImage)) return null
 
+  const dims = videoUrl ? await probeMediaDimensions(videoUrl) : null
   const videoEntries = videoUrl
-    ? [{ height: 720, label: 'MP4', quality: 'HD', url: videoUrl }]
+    ? [{
+        height: dims?.shortSide || 0,
+        width: dims?.width || null,
+        codec: dims?.codec || null,
+        label: 'MP4',
+        quality: dims ? `${dims.shortSide}p (${dims.width}×${dims.height})` : 'Original',
+        url: videoUrl,
+      }]
     : []
 
   const formats = buildFormatList(videoEntries, {
@@ -136,10 +146,17 @@ async function inspectViaPage(url) {
   }
 }
 
-async function inspect(url, platform) {
+async function inspect(url, platform, options = {}) {
   try {
-    const fastData = await inspectViaPage(url)
-    if (fastData) return fastData
+    const fastData = await inspectViaPage(url, options)
+    if (fastData && !(fastData.kind === 'profile' && fastData.items.length === 0)) return fastData
+    if (fastData?.kind === 'profile') {
+      try {
+        const playlist = await inspectPlaylistWithYtDlp(url, platform, options)
+        if (playlist.items.length) return playlist
+      } catch {}
+      return fastData
+    }
   } catch (err) {
     if (err?.status) throw err
     // Fall back to yt-dlp below if Snapchat blocks or obscures page JSON

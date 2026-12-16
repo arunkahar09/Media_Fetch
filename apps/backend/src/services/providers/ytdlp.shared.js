@@ -17,7 +17,7 @@ const IOS_YOUTUBE_USER_AGENT =
   'com.google.ios.youtube/19.45.4 (iPhone16,2; U; CPU iOS 18_1_0 like Mac OS X;)'
 
 const CHUNK_SIZE_BYTES = 8 * 1024 * 1024
-const DOWNGRADE_QUALITY_TIERS = [480, 360, 220, 144, 80]
+const DOWNGRADE_QUALITY_TIERS = [2160, 1440, 1080, 720, 540, 480, 360, 240, 144, 80]
 const MAX_CONCURRENT_SUBPROCESSES = Math.max(
   1,
   Number(process.env.MAX_CONCURRENT_JOBS) || 3,
@@ -50,7 +50,7 @@ function runLimitedSubprocess(taskFn) {
 
 let cachedFfmpegPath = null
 let cachedYtDlpPath = null
-let cachedCookieFilePath = null
+const cachedCookieFiles = new Map()
 
 function findWindowsBinary(wingetPrefix, exeName, extraCandidates = []) {
   if (process.platform !== 'win32') return null
@@ -155,43 +155,118 @@ function getFfmpegLocationArgs() {
   return ffmpeg !== 'ffmpeg' ? ['--ffmpeg-location', ffmpeg] : []
 }
 
-function resolveCookiesPath() {
-  const explicitFile = process.env.YTDLP_COOKIES_FILE?.trim()
-  if (explicitFile && fs.existsSync(explicitFile)) {
-    return explicitFile
-  }
+const PLATFORM_HOSTS = [
+  ['instagram', ['instagram.com', 'instagr.am']],
+  ['youtube', ['youtube.com', 'youtu.be', 'googlevideo.com']],
+  ['facebook', ['facebook.com', 'fb.watch']],
+  ['tiktok', ['tiktok.com']],
+  ['x', ['x.com', 'twitter.com']],
+  ['snapchat', ['snapchat.com']],
+]
 
-  const cookiesB64 = process.env.YTDLP_COOKIES_BASE64?.trim()
-  if (!cookiesB64) return null
-
-  const targetPath = path.join(os.tmpdir(), 'mediafetch-ytdlp-cookies.txt')
-  if (cachedCookieFilePath === targetPath && fs.existsSync(targetPath)) {
-    return targetPath
-  }
-
+function platformIdFromUrl(value) {
   try {
-    const decoded = Buffer.from(cookiesB64, 'base64').toString('utf8')
-    if (decoded.trim()) {
-      fs.writeFileSync(targetPath, decoded, 'utf8')
-      cachedCookieFilePath = targetPath
-      return targetPath
-    }
-  } catch (err) {
-    console.error('Failed to decode YTDLP_COOKIES_BASE64:', err.message)
+    const host = new URL(value).hostname.replace(/^www\./, '').toLowerCase()
+    const found = PLATFORM_HOSTS.find(([, domains]) =>
+      domains.some((domain) => host === domain || host.endsWith(`.${domain}`)),
+    )
+    return found?.[0] || ''
+  } catch {
+    return ''
   }
-  return null
 }
 
-function getCommonYtDlpArgs() {
-  const args = ['--force-ipv4']
-  const proxyUrl = process.env.YTDLP_PROXY?.trim()
-  if (proxyUrl) {
-    args.push('--proxy', proxyUrl)
+function normalizePlatformId(value) {
+  if (!value) return ''
+  if (typeof value === 'object') return String(value.id || '').toLowerCase()
+  const text = String(value).trim().toLowerCase()
+  if (PLATFORM_HOSTS.some(([id]) => id === text)) return text
+  return platformIdFromUrl(text)
+}
+
+function platformEnv(platformId, suffix) {
+  const prefix = platformId ? `${platformId.toUpperCase()}_` : ''
+  return (
+    (prefix && process.env[`${prefix}${suffix}`]?.trim()) ||
+    process.env[`YTDLP_${suffix}`]?.trim() ||
+    ''
+  )
+}
+
+function decodeCookies(platformId) {
+  const explicitFile = platformEnv(platformId, 'COOKIES_FILE')
+  if (explicitFile && fs.existsSync(explicitFile)) {
+    return fs.readFileSync(explicitFile, 'utf8')
   }
-  const cookiesPath = resolveCookiesPath()
-  if (cookiesPath) {
-    args.push('--cookies', cookiesPath)
+  const cookiesB64 = platformEnv(platformId, 'COOKIES_BASE64')
+  if (!cookiesB64) return ''
+  try {
+    return Buffer.from(cookiesB64, 'base64').toString('utf8')
+  } catch {
+    return ''
   }
+}
+
+function resolveCookiesPath(platformId = '') {
+  const id = normalizePlatformId(platformId) || 'default'
+  const explicitFile = platformEnv(id === 'default' ? '' : id, 'COOKIES_FILE')
+  if (explicitFile && fs.existsSync(explicitFile)) return explicitFile
+
+  const decoded = decodeCookies(id === 'default' ? '' : id)
+  if (!decoded.trim()) return null
+
+  const fingerprint = require('crypto')
+    .createHash('sha256')
+    .update(decoded)
+    .digest('hex')
+    .slice(0, 16)
+  const targetPath = path.join(
+    os.tmpdir(),
+    `mediafetch-${id}-cookies-${fingerprint}.txt`,
+  )
+  if (cachedCookieFiles.get(id) === targetPath && fs.existsSync(targetPath)) {
+    return targetPath
+  }
+  fs.writeFileSync(targetPath, decoded, { encoding: 'utf8', mode: 0o600 })
+  try { fs.chmodSync(targetPath, 0o600) } catch {}
+  cachedCookieFiles.set(id, targetPath)
+  return targetPath
+}
+
+// Direct HTML/API fetches do not go through yt-dlp, so they need the
+// platform cookie header explicitly. Only cookies for that platform's
+// domains are sent; secrets stay in server environment variables.
+function getPlatformCookieHeader(platformId, targetUrl = '') {
+  const id = normalizePlatformId(platformId) || platformIdFromUrl(targetUrl)
+  const domains = PLATFORM_HOSTS.find(([name]) => name === id)?.[1] || []
+  if (!domains.length) return ''
+  const text = decodeCookies(id)
+  if (!text) return ''
+  const pairs = []
+  for (const line of text.split(/\r?\n/)) {
+    if (!line || (line.startsWith('#') && !line.startsWith('#HttpOnly_'))) continue
+    const fields = line.replace(/^#HttpOnly_/, '').split('\t')
+    if (fields.length < 7) continue
+    const domain = fields[0].replace(/^\./, '').toLowerCase()
+    if (!domains.some((d) => domain === d || domain.endsWith(`.${d}`) || d.endsWith(`.${domain}`))) continue
+    if (fields[5] && fields[6] !== undefined) pairs.push(`${fields[5]}=${fields[6]}`)
+  }
+  return pairs.join('; ')
+}
+
+function getCommonYtDlpArgs(platformOrUrl = '') {
+  const platformId = normalizePlatformId(platformOrUrl)
+  const args = [
+    '--force-ipv4',
+    // Deno in Docker is auto-detected. Explicit Node covers local/Windows
+    // runs and images where Deno is absent. Node 22+ is required by yt-dlp.
+    '--js-runtimes',
+    `node:${process.execPath}`,
+  ]
+  const proxyUrl = platformEnv(platformId, 'PROXY')
+  if (proxyUrl) args.push('--proxy', proxyUrl)
+  const cookiesPath = resolveCookiesPath(platformId)
+  if (cookiesPath) args.push('--cookies', cookiesPath)
   return args
 }
 
@@ -451,6 +526,7 @@ function buildFormatList(videoEntries, options = {}) {
     extraImages = [],
     scaleDirectUrl = '',
     allowScale = true,
+    audioFormats = [],
   } = options
 
   const sortedVideos = [...videoEntries].sort((a, b) => (b.height || 0) - (a.height || 0))
@@ -476,10 +552,16 @@ function buildFormatList(videoEntries, options = {}) {
     sortedVideos.sort((a, b) => (b.height || 0) - (a.height || 0))
   }
 
-  const results = sortedVideos.map(({ label, quality, url }) => ({
-    label,
-    quality,
-    url,
+  const results = sortedVideos.map((entry) => ({
+    label: entry.label,
+    quality: entry.quality,
+    url: entry.url,
+    width: entry.width || null,
+    height: entry.height || null,
+    fps: entry.fps || null,
+    codec: entry.codec || null,
+    filesize: entry.filesize || null,
+    direct: /^https?:\/\//i.test(entry.url || ''),
   }))
 
   const mp3Source = isHttpUrl(audioUrl) ? audioUrl : isHttpUrl(scaleDirectUrl) ? scaleDirectUrl : ''
@@ -491,11 +573,22 @@ function buildFormatList(videoEntries, options = {}) {
     })
   }
 
-  if (isHttpUrl(audioUrl)) {
+  const seenAudio = new Set()
+  const audioEntries = audioFormats.length
+    ? audioFormats
+    : isHttpUrl(audioUrl)
+      ? [{ label: audioLabel, quality: audioQuality, url: audioUrl }]
+      : []
+  for (const entry of audioEntries) {
+    if (!isHttpUrl(entry.url) || seenAudio.has(entry.url)) continue
+    seenAudio.add(entry.url)
     results.push({
-      label: audioLabel,
-      quality: audioQuality,
-      url: audioUrl,
+      label: entry.label || 'M4A',
+      quality: entry.quality || 'Audio',
+      url: entry.url,
+      codec: entry.codec || null,
+      filesize: entry.filesize || null,
+      direct: true,
     })
   }
 
@@ -503,14 +596,20 @@ function buildFormatList(videoEntries, options = {}) {
   for (const img of extraImages) {
     if (!isHttpUrl(img) || seenImages.has(img)) continue
     seenImages.add(img)
-    results.push({ label: 'JPG', quality: 'Image', url: img })
+    results.push({
+      label: 'JPG',
+      quality: `Image ${seenImages.size}`,
+      url: img,
+      direct: true,
+    })
   }
 
   if (isHttpUrl(thumbnail) && !seenImages.has(thumbnail)) {
     results.push({
       label: 'JPG',
-      quality: 'Image',
+      quality: seenImages.size ? `Image ${seenImages.size + 1}` : 'Image',
       url: thumbnail,
+      direct: true,
     })
   }
 
@@ -519,70 +618,94 @@ function buildFormatList(videoEntries, options = {}) {
 
 function extractFormats(info) {
   const rawFormats = Array.isArray(info?.formats) ? info.formats : []
-  const videoFormats = rawFormats.filter(isVideoFormat)
-
-  const combined = videoFormats
-    .filter((f) => f.acodec && f.acodec !== 'none')
-    .sort(sortVideoFormats)
-
-  const videoOnlyOrUnknown = videoFormats
-    .filter((f) => !f.acodec || f.acodec === 'none')
-    .sort(sortVideoFormats)
-
-  const videoEntries = []
-  const hasNearHeight = (h) =>
-    h === 0
-      ? videoEntries.some((v) => v.height === 0)
-      : videoEntries.some((v) => v.height > 0 && Math.abs(v.height - h) <= 15)
-
-  for (const item of combined) {
-    const h = getVideoHeight(item)
-    if (hasNearHeight(h)) continue
-    videoEntries.push({
-      height: h,
-      label: item.ext ? String(item.ext).toUpperCase() : 'MP4',
-      quality: formatQuality(item, h),
-      url: item.url,
-    })
-  }
-
-  const audio = rawFormats
+  const videoFormats = rawFormats.filter(isVideoFormat).sort(sortVideoFormats)
+  const audioFormatsRaw = rawFormats
     .filter(isAudioOnlyFormat)
-    .sort((a, b) => (b.abr || 0) - (a.abr || 0))[0]
+    .sort((a, b) => (b.abr || b.tbr || 0) - (a.abr || a.tbr || 0))
+  const bestAudio = audioFormatsRaw[0]
 
-  for (const item of videoOnlyOrUnknown) {
+  // Keep the best stream for every real source height. Previously all
+  // combined formats were taken first, so a low-bitrate combined stream
+  // could hide a better video-only stream at the same height.
+  const byHeight = new Map()
+  for (const item of videoFormats) {
     const h = getVideoHeight(item)
-    if (hasNearHeight(h)) continue
-    const fmtId = item.format_id || 'bv*'
-    const mergeUrl =
-      isHttpUrl(item.url) && isHttpUrl(audio?.url)
-        ? `ytdlp-merge://${encodeURIComponent(fmtId)}|${encodeURIComponent(item.url)}|${encodeURIComponent(audio.url)}`
-        : `ytdlp-merge://${encodeURIComponent(fmtId)}`
-
-    videoEntries.push({
-      height: h,
-      label: 'MP4',
-      quality: formatQuality(item, h),
-      url: mergeUrl,
-    })
+    const key = h || `unknown-${item.format_id || item.url}`
+    const hasAudio = Boolean(item.acodec && item.acodec !== 'none')
+    const score =
+      (isH264Codec(item.vcodec) ? 1_000_000 : 0) +
+      (item.ext === 'mp4' ? 100_000 : 0) +
+      (hasAudio ? 10_000 : 0) +
+      Number(item.tbr || item.vbr || 0)
+    const previous = byHeight.get(key)
+    if (!previous || score > previous.score) byHeight.set(key, { item, score, h })
   }
+
+  const videoEntries = [...byHeight.values()]
+    .sort((a, b) => b.h - a.h)
+    .map(({ item, h }) => {
+      const hasAudio = Boolean(item.acodec && item.acodec !== 'none')
+      const fmtId = item.format_id || 'bv*'
+      const url = hasAudio
+        ? item.url
+        : isHttpUrl(item.url) && isHttpUrl(bestAudio?.url)
+          ? `ytdlp-merge://${encodeURIComponent(fmtId)}|${encodeURIComponent(item.url)}|${encodeURIComponent(bestAudio.url)}`
+          : `ytdlp-merge://${encodeURIComponent(fmtId)}`
+      return {
+        height: h,
+        width: Number(item.width || 0) || null,
+        fps: Number(item.fps || 0) || null,
+        codec: item.vcodec || null,
+        filesize: Number(item.filesize || item.filesize_approx || 0) || null,
+        label: 'MP4',
+        quality:
+          h > 0
+            ? `${h}p${item.width && item.height ? ` (${item.width}×${item.height})` : ''}`
+            : formatQuality(item, h),
+        url,
+      }
+    })
 
   if (videoEntries.length === 0 && isHttpUrl(info?.url)) {
     const h = getVideoHeight(info)
     const hasAudio = info.acodec && info.acodec !== 'none'
     videoEntries.push({
       height: h,
-      label: info.ext ? String(info.ext).toUpperCase() : 'MP4',
-      quality: h > 0 ? `${h}p` : 'HD',
+      width: Number(info.width || 0) || null,
+      fps: Number(info.fps || 0) || null,
+      codec: info.vcodec || null,
+      filesize: Number(info.filesize || info.filesize_approx || 0) || null,
+      label: 'MP4',
+      quality: h > 0 ? `${h}p` : 'Original',
       url: hasAudio ? info.url : 'ytdlp-merge://best',
     })
   }
 
+  const seenAudioQuality = new Set()
+  const audioFormats = []
+  for (const item of audioFormatsRaw) {
+    const abr = Math.round(Number(item.abr || item.tbr || 0))
+    const key = `${item.ext || 'm4a'}-${abr}`
+    if (seenAudioQuality.has(key)) continue
+    seenAudioQuality.add(key)
+    audioFormats.push({
+      label: item.ext ? String(item.ext).toUpperCase().replace('MP4', 'M4A') : 'M4A',
+      quality: abr ? `${abr}kbps` : 'Audio',
+      url: item.url,
+      codec: item.acodec || null,
+      filesize: Number(item.filesize || item.filesize_approx || 0) || null,
+    })
+  }
+
+  const combined = videoFormats.filter((f) => f.acodec && f.acodec !== 'none')
   return buildFormatList(videoEntries, {
-    audioUrl: audio?.url || '',
-    audioLabel: audio?.ext ? String(audio.ext).toUpperCase() : 'M4A',
-    audioQuality: audio?.abr ? `${Math.round(audio.abr)}kbps` : 'Audio',
+    audioUrl: bestAudio?.url || '',
+    audioFormats,
     thumbnail: info?.thumbnail || '',
+    extraImages: (Array.isArray(info?.thumbnails) ? info.thumbnails : [])
+      .map((t) => t?.url)
+      .filter(isHttpUrl)
+      .slice(-1),
     scaleDirectUrl: combined[combined.length - 1]?.url || '',
   })
 }
@@ -712,7 +835,7 @@ async function inspectWithYtDlp(url, platform, options = {}) {
           '--no-check-formats',
           '--socket-timeout',
           '8',
-          ...getCommonYtDlpArgs(),
+          ...getCommonYtDlpArgs(platform?.id || url),
           url,
         ],
         { timeout: 22000, maxBuffer: 10 * 1024 * 1024 },
@@ -740,10 +863,34 @@ async function inspectWithYtDlp(url, platform, options = {}) {
     throw err
   }
 
-  const primary =
-    !info?.formats?.length && Array.isArray(info?.entries) && info.entries[0]
-      ? info.entries[0]
-      : info
+  const entries = Array.isArray(info?.entries) ? info.entries.filter(Boolean) : []
+  if (!info?.formats?.length && entries.length > 1) {
+    const items = entries
+      .map((entry, index) => {
+        const formats = extractFormats(entry)
+        if (!formats.length) return null
+        return {
+          id: String(entry.id || index + 1),
+          title: String(entry.title || `Media ${index + 1}`).slice(0, 180),
+          url: entry.webpage_url || entry.url || url,
+          thumbnail: isHttpUrl(entry.thumbnail) ? entry.thumbnail : '',
+          isVideo: formats.some((f) => f.label === 'MP4'),
+          type: formats.some((f) => f.label === 'MP4') ? 'Video' : 'Photo',
+          formats,
+        }
+      })
+      .filter(Boolean)
+    if (items.length > 1) {
+      return {
+        kind: 'collection',
+        title: String(info.title || `${platform.name} Media`).slice(0, 180),
+        thumbnail: items[0]?.thumbnail || '',
+        platform: platform.name,
+        items,
+      }
+    }
+  }
+  const primary = !info?.formats?.length && entries[0] ? entries[0] : info
 
   const formats = extractFormats(primary)
   if (formats.length === 0) {
@@ -941,7 +1088,7 @@ async function downloadWithYtDlp(sourceUrl, outputPath, options = {}) {
             '3',
             '--socket-timeout',
             '12',
-            ...getCommonYtDlpArgs(),
+            ...getCommonYtDlpArgs(sourceUrl),
             ...getFfmpegLocationArgs(),
             '-f',
             srcSelector,
@@ -995,7 +1142,7 @@ async function downloadWithYtDlp(sourceUrl, outputPath, options = {}) {
             '3',
             '--socket-timeout',
             '12',
-            ...getCommonYtDlpArgs(),
+            ...getCommonYtDlpArgs(sourceUrl),
             '-f',
             'ba/b',
             '-o',
@@ -1059,7 +1206,7 @@ async function downloadWithYtDlp(sourceUrl, outputPath, options = {}) {
     '3',
     '--socket-timeout',
     '12',
-    ...getCommonYtDlpArgs(),
+    ...getCommonYtDlpArgs(sourceUrl),
     ...getFfmpegLocationArgs(),
     '-f',
     formatSelector,
@@ -1089,7 +1236,9 @@ function formatDurationLabel(seconds) {
   return `${mins}:${String(secs).padStart(2, '0')}`
 }
 
-async function inspectPlaylistWithYtDlp(url, platform, limit = 12) {
+async function inspectPlaylistWithYtDlp(url, platform, options = {}) {
+  const limit = Math.max(1, Math.min(50, Number(options.limit) || 24))
+  const offset = Math.max(0, Number(options.offset) || 0)
   const ytDlp = resolveYtDlpPath()
   let stdout
   try {
@@ -1100,11 +1249,13 @@ async function inspectPlaylistWithYtDlp(url, platform, limit = 12) {
           '--flat-playlist',
           '--dump-single-json',
           '--no-warnings',
+          '--playlist-start',
+          String(offset + 1),
           '--playlist-end',
-          String(limit),
+          String(offset + limit + 1),
           '--socket-timeout',
           '10',
-          ...getCommonYtDlpArgs(),
+          ...getCommonYtDlpArgs(platform?.id || url),
           url,
         ],
         { timeout: 22000, maxBuffer: 10 * 1024 * 1024 },
@@ -1127,7 +1278,7 @@ async function inspectPlaylistWithYtDlp(url, platform, limit = 12) {
   const rawEntries = Array.isArray(info?.entries) ? info.entries : []
   const items = rawEntries
     .filter((e) => e && (isHttpUrl(e.url) || isHttpUrl(e.webpage_url) || e.id))
-    .slice(0, limit)
+    .slice(0, limit + 1)
     .map((e, idx) => {
       let itemUrl = e.webpage_url || e.url || ''
       if (!isHttpUrl(itemUrl) && platform?.id === 'youtube' && e.id) {
@@ -1152,6 +1303,8 @@ async function inspectPlaylistWithYtDlp(url, platform, limit = 12) {
       }
     })
     .filter((item) => isHttpUrl(item.url))
+  const hasMore = items.length > limit
+  if (hasMore) items.length = limit
 
   const thumbs = Array.isArray(info?.thumbnails) ? info.thumbnails : []
   const profileAvatar =
@@ -1177,6 +1330,43 @@ async function inspectPlaylistWithYtDlp(url, platform, limit = 12) {
       url: info?.webpage_url || url,
     },
     items,
+    pagination: {
+      offset,
+      limit,
+      hasMore,
+      nextOffset: hasMore ? offset + items.length : null,
+    },
+  }
+}
+
+async function probeMediaDimensions(mediaUrl) {
+  if (!isHttpUrl(mediaUrl)) return null
+  try {
+    const { stdout } = await runLimitedSubprocess(() =>
+      execFileAsync(
+        process.env.FFPROBE_PATH?.trim() || 'ffprobe',
+        [
+          '-v', 'error',
+          '-select_streams', 'v:0',
+          '-show_entries', 'stream=width,height,codec_name,r_frame_rate',
+          '-of', 'json',
+          mediaUrl,
+        ],
+        { timeout: 12000, maxBuffer: 1024 * 1024 },
+      ),
+    )
+    const stream = JSON.parse(stdout)?.streams?.[0]
+    const width = Number(stream?.width || 0)
+    const height = Number(stream?.height || 0)
+    if (!width || !height) return null
+    return {
+      width,
+      height,
+      shortSide: Math.min(width, height),
+      codec: stream.codec_name || null,
+    }
+  } catch {
+    return null
   }
 }
 
@@ -1194,4 +1384,8 @@ module.exports = {
   inspectWithYtDlp,
   inspectPlaylistWithYtDlp,
   downloadWithYtDlp,
+  getCommonYtDlpArgs,
+  getPlatformCookieHeader,
+  platformIdFromUrl,
+  probeMediaDimensions,
 }

@@ -5,6 +5,8 @@ const urlSchema = z.object({
     .string({ error: 'Media URL is required' })
     .trim()
     .min(1, 'Media URL is required'),
+  offset: z.coerce.number().int().min(0).max(100000).optional().default(0),
+  limit: z.coerce.number().int().min(1).max(50).optional().default(24),
 })
 
 function isPrivateHost(hostname) {
@@ -40,6 +42,10 @@ function validateMediaUrl(req, res, next) {
     }
 
     req.validatedUrl = parsedUrl.toString()
+    req.inspectOptions = {
+      offset: parsedBody.data.offset,
+      limit: parsedBody.data.limit,
+    }
     return next()
   } catch {
     return res.status(400).json({ error: 'Invalid URL format' })

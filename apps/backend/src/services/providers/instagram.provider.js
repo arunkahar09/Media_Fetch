@@ -6,6 +6,9 @@ const {
   extractMetaContent,
   buildFormatList,
   inspectWithYtDlp,
+  inspectPlaylistWithYtDlp,
+  getPlatformCookieHeader,
+  probeMediaDimensions,
 } = require('./ytdlp.shared')
 
 const RESERVED_IG_SEGMENTS = new Set([
@@ -99,6 +102,9 @@ async function fetchInstagramHtml(targetUrl) {
       Accept: 'text/html,application/xhtml+xml',
       'Accept-Language': 'en-US,en;q=0.9',
       Referer: 'https://www.instagram.com/',
+      ...(getPlatformCookieHeader('instagram', targetUrl)
+        ? { Cookie: getPlatformCookieHeader('instagram', targetUrl) }
+        : {}),
     },
     redirect: 'follow',
     signal: AbortSignal.timeout(5500),
@@ -107,8 +113,12 @@ async function fetchInstagramHtml(targetUrl) {
   return response.text()
 }
 
-async function inspectPublicProfile(username) {
+async function inspectPublicProfile(username, platform, options = {}) {
   const profileUrl = `https://www.instagram.com/${encodeURIComponent(username)}/`
+
+  if ((options.offset || 0) > 0) {
+    return inspectPlaylistWithYtDlp(profileUrl, platform, options)
+  }
 
   // 1. Try Instagram public web_profile_info endpoint
   try {
@@ -121,6 +131,9 @@ async function inspectPublicProfile(username) {
           'Accept-Language': 'en-US,en;q=0.9',
           'x-ig-app-id': '936619743392459',
           Referer: profileUrl,
+          ...(getPlatformCookieHeader('instagram', profileUrl)
+            ? { Cookie: getPlatformCookieHeader('instagram', profileUrl) }
+            : {}),
         },
         signal: AbortSignal.timeout(5500),
       },
@@ -149,7 +162,7 @@ async function inspectPublicProfile(username) {
           : []
 
         const items = edges
-          .slice(0, 12)
+          .slice(options.offset || 0, (options.offset || 0) + (options.limit || 24) + 1)
           .map(({ node }) => {
             if (!node?.shortcode) return null
             const isVideo = Boolean(node.is_video)
@@ -191,7 +204,22 @@ async function inspectPublicProfile(username) {
             postsCount: user.edge_owner_to_timeline_media?.count ?? items.length,
             url: profileUrl,
           },
-          items,
+          items: items.slice(0, options.limit || 24),
+          pagination: {
+            offset: options.offset || 0,
+            limit: options.limit || 24,
+            // web_profile_info only returns the first timeline page. If it
+            // filled the requested page, yt-dlp pagination is used for the
+            // next request; otherwise there is no reliable next cursor here.
+            hasMore:
+              items.length > (options.limit || 24) ||
+              (user.edge_owner_to_timeline_media?.count || 0) > items.length,
+            nextOffset:
+              items.length > (options.limit || 24) ||
+              (user.edge_owner_to_timeline_media?.count || 0) > items.length
+                ? Math.min(items.length, options.limit || 24)
+                : null,
+          },
           note:
             items.length === 0
               ? 'No public posts were returned for this profile.'
@@ -203,7 +231,16 @@ async function inspectPublicProfile(username) {
     if (err?.status === 403 || err?.status === 404) throw err
   }
 
-  // 2. Fallback: public HTML OpenGraph profile metadata
+  // 2. yt-dlp profile/playlist extraction. This is the path that can use
+  // INSTAGRAM_COOKIES_BASE64 / INSTAGRAM_PROXY and pagination.
+  try {
+    const playlist = await inspectPlaylistWithYtDlp(profileUrl, platform, options)
+    if (playlist.items.length) return playlist
+  } catch {
+    // Continue to OpenGraph profile info below.
+  }
+
+  // 3. Fallback: public HTML OpenGraph profile metadata
   const html = await fetchInstagramHtml(profileUrl).catch(() => '')
   if (html && !/\/accounts\/login/i.test(html)) {
     const ogTitle = extractMetaContent(html, 'og:title')
@@ -228,6 +265,7 @@ async function inspectPublicProfile(username) {
           url: profileUrl,
         },
         items: [],
+        pagination: { offset: options.offset || 0, limit: options.limit || 24, hasMore: false, nextOffset: null },
         note: 'Full profile post browsing is temporarily limited by Instagram. Public profile info is shown above — paste an individual Reel or Post link to download media.',
       }
     }
@@ -284,7 +322,7 @@ async function inspectViaEmbed(canonicalUrl) {
     return null
   }
 
-  let height = 720
+  let height = 0
   const dimMatch = html.match(/"dimensions"\s*:\s*\{\s*"height"\s*:\s*(\d+)\s*,\s*"width"\s*:\s*(\d+)/)
   if (dimMatch) {
     const h = Number(dimMatch[1])
@@ -312,15 +350,64 @@ async function inspectViaEmbed(canonicalUrl) {
   const thumbnail = media.displayUrls[0] || ''
   const primaryVideo = media.videoUrls[0] || ''
 
+  // Carousel / multi-media post: do not drop children after the first one.
+  if (media.videoUrls.length > 1) {
+    const items = []
+    for (let i = 0; i < media.videoUrls.length; i += 1) {
+      const videoUrl = media.videoUrls[i]
+      const dims = await probeMediaDimensions(videoUrl)
+      const h = dims?.shortSide || height
+      items.push({
+        id: `${shortcode}-${i + 1}`,
+        title: `${title} (${i + 1})`,
+        url: canonicalUrl,
+        thumbnail: media.displayUrls[i] || thumbnail,
+        isVideo: true,
+        type: 'Video',
+        formats: buildFormatList(
+          [{
+            height: h,
+            width: dims?.width || null,
+            codec: dims?.codec || null,
+            label: 'MP4',
+            quality: h ? `${h}p` : 'Original',
+            url: videoUrl,
+          }],
+          {
+            thumbnail: media.displayUrls[i] || thumbnail,
+            scaleDirectUrl: videoUrl,
+            allowScale: Boolean(h),
+          },
+        ),
+      })
+    }
+    return {
+      kind: 'collection',
+      title,
+      thumbnail,
+      platform: 'Instagram',
+      items,
+    }
+  }
+
+  const dims = primaryVideo ? await probeMediaDimensions(primaryVideo) : null
+  if (dims?.shortSide) height = dims.shortSide
   const videoEntries = primaryVideo
-    ? [{ height, label: 'MP4', quality: `${height}p`, url: primaryVideo }]
+    ? [{
+        height,
+        width: dims?.width || null,
+        codec: dims?.codec || null,
+        label: 'MP4',
+        quality: height ? `${height}p` : 'Original',
+        url: primaryVideo,
+      }]
     : []
 
   const formats = buildFormatList(videoEntries, {
     thumbnail,
     extraImages: media.displayUrls,
     scaleDirectUrl: primaryVideo,
-    allowScale: Boolean(primaryVideo),
+    allowScale: Boolean(primaryVideo && height),
   })
 
   if (formats.length === 0) return null
@@ -334,12 +421,24 @@ async function inspectViaEmbed(canonicalUrl) {
   }
 }
 
-async function inspect(url, platform) {
+async function inspect(url, platform, options = {}) {
   const canonicalUrl = await resolveShareUrl(url)
 
   const profileUsername = extractProfileUsername(canonicalUrl)
   if (profileUsername) {
-    return inspectPublicProfile(profileUsername)
+    return inspectPublicProfile(profileUsername, platform, options)
+  }
+
+  const isPost = /\/p\//i.test(canonicalUrl)
+  if (isPost) {
+    try {
+      const ytData = await inspectWithYtDlp(canonicalUrl, platform, {
+        allowOgFallback: false,
+      })
+      if (ytData) return ytData
+    } catch {
+      // Embed fallback below.
+    }
   }
 
   try {

@@ -458,6 +458,12 @@ export default function App() {
   const selectedPlatform = PLATFORMS.find((p) => p.id === activePage) || null
   const isHomeOrAbout = activePage === 'home' || activePage === 'about'
 
+  useEffect(() => {
+    document.title = selectedPlatform
+      ? `${selectedPlatform.name} Downloader - VideoDropper`
+      : 'VideoDropper - Free Instagram Reel, YouTube Shorts & Social Media Downloader'
+  }, [selectedPlatform])
+
   return (
     <div className="min-h-screen overflow-x-hidden bg-[#fbfbff] text-slate-900 transition-colors dark:bg-[#0a0a14] dark:text-white">
       <div className="pointer-events-none fixed inset-0">

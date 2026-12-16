@@ -2,7 +2,20 @@ const {
   extractFormats,
   isHttpUrl,
   inspectWithYtDlp,
+  inspectPlaylistWithYtDlp,
 } = require('./ytdlp.shared')
+
+function isYouTubeChannelOrPlaylist(urlString) {
+  try {
+    const parsed = new URL(urlString)
+    const pathname = parsed.pathname || '/'
+    if (parsed.searchParams.get('v')) return false
+    if (/^\/(?:shorts|live|embed|v)\//i.test(pathname)) return false
+    return /^\/(?:@[^/]+|channel\/[^/]+|c\/[^/]+|user\/[^/]+|playlist)/i.test(pathname)
+  } catch {
+    return false
+  }
+}
 
 function extractYouTubeVideoId(urlString) {
   try {
@@ -134,6 +147,10 @@ async function inspectViaInnerTube(url) {
 }
 
 async function inspect(url, platform) {
+  if (isYouTubeChannelOrPlaylist(url)) {
+    return inspectPlaylistWithYtDlp(url, platform, 12)
+  }
+
   try {
     const fastData = await inspectViaInnerTube(url)
     if (fastData) return fastData

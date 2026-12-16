@@ -78,11 +78,31 @@ async function inspectViaPage(url) {
   }
 
   if (!videoUrl && isProfileUrl(url)) {
-    const err = new Error(
-      'Snapchat profile links do not expose videos. Please paste a direct Spotlight link (snapchat.com/spotlight/...).',
-    )
-    err.status = 400
-    throw err
+    const ogImage =
+      extractMetaContent(html, 'og:image:secure_url') ||
+      extractMetaContent(html, 'og:image')
+    const ogTitle =
+      extractMetaContent(html, 'og:title') ||
+      extractMetaContent(html, 'twitter:title') ||
+      'Snapchat Profile'
+    const ogDesc = extractMetaContent(html, 'og:description')
+
+    return {
+      kind: 'profile',
+      platform: 'Snapchat',
+      title: ogTitle.slice(0, 120),
+      profile: {
+        name: ogTitle.slice(0, 120),
+        username: '',
+        bio: ogDesc.slice(0, 260),
+        avatar: isHttpUrl(ogImage) ? ogImage : '',
+        followers: null,
+        postsCount: null,
+        url,
+      },
+      items: [],
+      note: 'Snapchat profiles only share public profile info and avatar. Paste a direct Spotlight URL (snapchat.com/spotlight/...) to download videos.',
+    }
   }
 
   const ogImage =

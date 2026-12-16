@@ -8,20 +8,38 @@ const {
   inspectWithYtDlp,
 } = require('./ytdlp.shared')
 
+const RESERVED_IG_SEGMENTS = new Set([
+  'p',
+  'reel',
+  'reels',
+  'tv',
+  'stories',
+  'share',
+  'explore',
+  'accounts',
+  'about',
+  'legal',
+  'developer',
+  'direct',
+])
+
 function extractShortcode(url) {
   const match = String(url).match(/\/(?:reel|reels|p|tv)\/([A-Za-z0-9_-]+)/i)
   return match ? match[1] : ''
 }
 
-function isProfileUrl(url) {
+function extractProfileUsername(url) {
   try {
     const pathname = new URL(url).pathname.replace(/\/+$/, '') || '/'
-    if (pathname === '/') return true
-    if (/^\/(?:p|reel|reels|tv|stories|share)\//i.test(pathname)) return false
-    if (/^\/[^/]+\/(?:p|reel|tv)\//i.test(pathname)) return false
-    return /^\/[A-Za-z0-9._]+(?:\/(?:reels|tagged|channel))?$/i.test(pathname)
+    if (pathname === '/') return ''
+    if (/^\/(?:p|reel|reels|tv|stories|share)\//i.test(pathname)) return ''
+    if (/^\/[^/]+\/(?:p|reel|tv)\//i.test(pathname)) return ''
+    const match = pathname.match(/^\/([A-Za-z0-9._]{1,40})(?:\/(?:reels|tagged|channel))?$/i)
+    if (!match) return ''
+    const candidate = match[1]
+    return RESERVED_IG_SEGMENTS.has(candidate.toLowerCase()) ? '' : candidate
   } catch {
-    return false
+    return ''
   }
 }
 
@@ -89,6 +107,139 @@ async function fetchInstagramHtml(targetUrl) {
   return response.text()
 }
 
+async function inspectPublicProfile(username) {
+  const profileUrl = `https://www.instagram.com/${encodeURIComponent(username)}/`
+
+  // 1. Try Instagram public web_profile_info endpoint
+  try {
+    const apiRes = await fetch(
+      `https://www.instagram.com/api/v1/users/web_profile_info/?username=${encodeURIComponent(username)}`,
+      {
+        headers: {
+          'User-Agent': BROWSER_USER_AGENT,
+          Accept: 'application/json',
+          'Accept-Language': 'en-US,en;q=0.9',
+          'x-ig-app-id': '936619743392459',
+          Referer: profileUrl,
+        },
+        signal: AbortSignal.timeout(5500),
+      },
+    )
+
+    if (apiRes.status === 404) {
+      const err = new Error(`Instagram user "@${username}" was not found.`)
+      err.status = 404
+      throw err
+    }
+
+    if (apiRes.ok) {
+      const payload = await apiRes.json().catch(() => null)
+      const user = payload?.data?.user
+      if (user) {
+        if (user.is_private) {
+          const err = new Error(
+            `@${user.username || username} is a private Instagram account. Only public profiles can be viewed.`,
+          )
+          err.status = 403
+          throw err
+        }
+
+        const edges = Array.isArray(user.edge_owner_to_timeline_media?.edges)
+          ? user.edge_owner_to_timeline_media.edges
+          : []
+
+        const items = edges
+          .slice(0, 12)
+          .map(({ node }) => {
+            if (!node?.shortcode) return null
+            const isVideo = Boolean(node.is_video)
+            const type =
+              node.__typename === 'GraphSidecar'
+                ? 'Album'
+                : isVideo
+                  ? node.product_type === 'clips'
+                    ? 'Reel'
+                    : 'Video'
+                  : 'Photo'
+            const caption = node.edge_media_to_caption?.edges?.[0]?.node?.text || ''
+            return {
+              id: String(node.id || node.shortcode),
+              title:
+                decodeHtmlEntities(caption).replace(/\s+/g, ' ').trim().slice(0, 140) ||
+                `${type} (${node.shortcode})`,
+              url: isVideo
+                ? `https://www.instagram.com/reel/${node.shortcode}/`
+                : `https://www.instagram.com/p/${node.shortcode}/`,
+              thumbnail: node.display_url || node.thumbnail_src || '',
+              isVideo,
+              type,
+              duration: '',
+            }
+          })
+          .filter(Boolean)
+
+        return {
+          kind: 'profile',
+          platform: 'Instagram',
+          title: user.full_name || `@${user.username}`,
+          profile: {
+            name: user.full_name || user.username,
+            username: `@${user.username}`,
+            bio: decodeHtmlEntities(user.biography || '').slice(0, 280),
+            avatar: user.profile_pic_url_hd || user.profile_pic_url || '',
+            followers: user.edge_followed_by?.count ?? null,
+            postsCount: user.edge_owner_to_timeline_media?.count ?? items.length,
+            url: profileUrl,
+          },
+          items,
+          note:
+            items.length === 0
+              ? 'No public posts were returned for this profile.'
+              : '',
+        }
+      }
+    }
+  } catch (err) {
+    if (err?.status === 403 || err?.status === 404) throw err
+  }
+
+  // 2. Fallback: public HTML OpenGraph profile metadata
+  const html = await fetchInstagramHtml(profileUrl).catch(() => '')
+  if (html && !/\/accounts\/login/i.test(html)) {
+    const ogTitle = extractMetaContent(html, 'og:title')
+    const ogDesc = extractMetaContent(html, 'og:description')
+    const ogImage =
+      extractMetaContent(html, 'og:image:secure_url') ||
+      extractMetaContent(html, 'og:image')
+
+    const looksLikeLogin = /^login\s*[•|-]/i.test(ogTitle || '')
+    if (!looksLikeLogin && (ogTitle || isHttpUrl(ogImage))) {
+      return {
+        kind: 'profile',
+        platform: 'Instagram',
+        title: ogTitle || `@${username}`,
+        profile: {
+          name: ogTitle.replace(/\(@[^)]+\).*/, '').trim() || username,
+          username: `@${username}`,
+          bio: ogDesc.slice(0, 260),
+          avatar: isHttpUrl(ogImage) ? ogImage : '',
+          followers: null,
+          postsCount: null,
+          url: profileUrl,
+        },
+        items: [],
+        note: 'Instagram limited full post grid from this server IP (rate limit / login check). Profile info is shown above — paste an individual Reel or Post link to download media.',
+      }
+    }
+  }
+
+  const blockedErr = new Error(
+    `Instagram blocked profile fetching for "@${username}" from this server IP (login required). Paste an individual Reel or Post link instead, or run locally.`,
+  )
+  blockedErr.status = 503
+  throw blockedErr
+}
+
 async function inspectViaEmbed(canonicalUrl) {
   const shortcode = extractShortcode(canonicalUrl)
   if (!shortcode) return null
@@ -110,7 +261,6 @@ async function inspectViaEmbed(canonicalUrl) {
     }
   }
 
-  // Fallback to public OG tags on the post page if embeds returned nothing
   if (media.videoUrls.length === 0 && media.displayUrls.length === 0) {
     const postHtml = await fetchInstagramHtml(canonicalUrl).catch(() => '')
     if (postHtml) {
@@ -187,19 +337,16 @@ async function inspectViaEmbed(canonicalUrl) {
 async function inspect(url, platform) {
   const canonicalUrl = await resolveShareUrl(url)
 
-  if (isProfileUrl(canonicalUrl)) {
-    const err = new Error(
-      'Instagram profile links cannot be fetched directly. Please paste an individual Reel, Video, or Post link (e.g. instagram.com/reel/... or instagram.com/p/...).',
-    )
-    err.status = 400
-    throw err
+  const profileUsername = extractProfileUsername(canonicalUrl)
+  if (profileUsername) {
+    return inspectPublicProfile(profileUsername)
   }
 
   try {
     const embedData = await inspectViaEmbed(canonicalUrl)
     if (embedData) return embedData
   } catch {
-    // Fall back to yt-dlp below when embed is blocked or unsupported (e.g. stories)
+    // Fall back to yt-dlp below when embed is blocked or unsupported
   }
 
   return inspectWithYtDlp(canonicalUrl, platform, { allowOgFallback: true })

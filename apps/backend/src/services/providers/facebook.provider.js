@@ -7,6 +7,18 @@ const {
   inspectWithYtDlp,
 } = require('./ytdlp.shared')
 
+function isFacebookProfileUrl(url) {
+  try {
+    const pathname = new URL(url).pathname.replace(/\/+$/, '') || '/'
+    if (/\/(?:videos|reel|watch|share|posts|photo|permalink)\b/i.test(pathname)) {
+      return false
+    }
+    return pathname !== '/'
+  } catch {
+    return false
+  }
+}
+
 async function inspectViaHtml(url) {
   const response = await fetch(url, {
     headers: {
@@ -65,7 +77,28 @@ async function inspectViaHtml(url) {
     videoEntries.push({ height: 720, label: 'MP4', quality: 'HD', url: ogVideo })
   }
 
-  if (videoEntries.length === 0) return null
+  if (videoEntries.length === 0) {
+    const looksLikeLogin = /^log\s*in|^facebook$/i.test((ogTitle || '').trim())
+    if (isFacebookProfileUrl(url) && !looksLikeLogin && (ogTitle || isHttpUrl(ogImage))) {
+      return {
+        kind: 'profile',
+        platform: 'Facebook',
+        title: ogTitle.slice(0, 120) || 'Facebook Profile',
+        profile: {
+          name: ogTitle.slice(0, 120) || 'Facebook Page',
+          username: '',
+          bio: extractMetaContent(html, 'og:description').slice(0, 260),
+          avatar: isHttpUrl(ogImage) ? ogImage : '',
+          followers: null,
+          postsCount: null,
+          url,
+        },
+        items: [],
+        note: 'Facebook does not expose full profile post lists without login. Paste an individual public Reel or Video link to download.',
+      }
+    }
+    return null
+  }
 
   const primaryVideoUrl = hdUrl || sdUrl || videoEntries[0].url
   const formats = buildFormatList(videoEntries, {

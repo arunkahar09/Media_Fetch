@@ -1,13 +1,18 @@
 import { useEffect, useMemo, useRef, useState } from 'react'
 import {
   AlertCircle,
+  ArrowLeft,
   ArrowRight,
   Clipboard,
   Copy,
   Download,
+  ExternalLink,
+  Film,
+  Image as ImageIcon,
   Link2,
   Loader2,
   Play,
+  User,
   X,
 } from 'lucide-react'
 
@@ -18,6 +23,36 @@ function isValidHttpUrl(value) {
   } catch {
     return false
   }
+}
+
+function normalizeInputToUrl(rawValue, platformId) {
+  const trimmed = String(rawValue || '').trim()
+  if (!trimmed) return ''
+  if (/^https?:\/\//i.test(trimmed)) return trimmed
+
+  if (
+    platformId !== 'all' &&
+    platformId !== 'direct' &&
+    /^@?[a-zA-Z0-9._-]{1,60}$/.test(trimmed)
+  ) {
+    const handle = trimmed.replace(/^@/, '')
+    if (platformId === 'instagram') return `https://www.instagram.com/${handle}/`
+    if (platformId === 'youtube') return `https://www.youtube.com/@${handle}`
+    if (platformId === 'tiktok') return `https://www.tiktok.com/@${handle}`
+    if (platformId === 'x') return `https://x.com/${handle}`
+    if (platformId === 'snapchat') return `https://www.snapchat.com/add/${handle}`
+    if (platformId === 'facebook') return `https://www.facebook.com/${handle}`
+  }
+
+  return trimmed
+}
+
+function formatCompactCount(count) {
+  const num = Number(count)
+  if (!Number.isFinite(num) || num <= 0) return ''
+  if (num >= 1_000_000) return `${(num / 1_000_000).toFixed(1)}M`
+  if (num >= 1_000) return `${(num / 1_000).toFixed(1)}K`
+  return String(num)
 }
 
 export default function PlatformDownloadCard({
@@ -34,10 +69,13 @@ export default function PlatformDownloadCard({
 }) {
   const [url, setUrl] = useState('')
   const [loading, setLoading] = useState(false)
+  const [loadingItemUrl, setLoadingItemUrl] = useState('')
   const [progress, setProgress] = useState(0)
   const [error, setError] = useState('')
   const [mismatchPlatform, setMismatchPlatform] = useState(null)
+  const [profileResult, setProfileResult] = useState(null)
   const [result, setResult] = useState(null)
+  const [activeItemUrl, setActiveItemUrl] = useState('')
   const [selectedFormat, setSelectedFormat] = useState(null)
   const [previewOpen, setPreviewOpen] = useState(false)
   const [previewError, setPreviewError] = useState(false)
@@ -68,10 +106,15 @@ export default function PlatformDownloadCard({
     }
   }, [])
 
+  const normalizedUrl = useMemo(
+    () => normalizeInputToUrl(url, platform.id),
+    [url, platform.id],
+  )
+
   const detectedUrlPlatform = useMemo(() => {
-    if (!url.trim()) return null
-    return detectPlatform(url)
-  }, [url, detectPlatform])
+    if (!normalizedUrl) return null
+    return detectPlatform(normalizedUrl)
+  }, [normalizedUrl, detectPlatform])
 
   const previewFormat = useMemo(() => {
     const formats = result?.formats || []
@@ -103,7 +146,9 @@ export default function PlatformDownloadCard({
 
   const clearCard = () => {
     setUrl('')
+    setProfileResult(null)
     setResult(null)
+    setActiveItemUrl('')
     setSelectedFormat(null)
     setError('')
     setMismatchPlatform(null)
@@ -128,45 +173,57 @@ export default function PlatformDownloadCard({
     }
   }
 
-  const handleInspect = async () => {
+  const runInspect = async (targetInput, options = {}) => {
+    const { keepProfile = false } = options
     if (loading) return
 
-    const trimmedUrl = url.trim()
+    const targetUrl = normalizeInputToUrl(targetInput, platform.id)
     setError('')
     setMismatchPlatform(null)
     setResult(null)
     setSelectedFormat(null)
     setPreviewOpen(false)
     setPreviewError(false)
+    if (!keepProfile) {
+      setProfileResult(null)
+      setActiveItemUrl('')
+    } else {
+      setLoadingItemUrl(targetUrl)
+    }
 
-    if (!trimmedUrl) {
-      setError(`Please paste a public ${platform.name} URL.`)
+    if (!targetUrl) {
+      setError(`Please paste a public ${platform.name} URL or username.`)
+      setLoadingItemUrl('')
       return
     }
 
-    if (!isValidHttpUrl(trimmedUrl)) {
-      setError('Enter a valid URL beginning with http:// or https://')
+    if (!isValidHttpUrl(targetUrl)) {
+      setError('Enter a valid URL (http/https) or a valid @username.')
+      setLoadingItemUrl('')
       return
     }
 
-    const detected = detectPlatform(trimmedUrl)
+    const detected = detectPlatform(targetUrl)
     if (!detected) {
       setError(
         platform.id === 'all'
           ? 'Unsupported URL. Public Instagram, YouTube, Facebook, TikTok, X, Snapchat, or direct media links are supported.'
           : `This URL is not supported by ${platform.name}. Check the link and try again.`,
       )
+      setLoadingItemUrl('')
       return
     }
 
     if (platform.id !== 'all' && detected.id !== platform.id) {
       setMismatchPlatform(detected)
       setError(`This is a ${detected.name} link. Switch to the ${detected.name} page to download it.`)
+      setLoadingItemUrl('')
       return
     }
 
     if (!apiEndpoint) {
       setError('Backend API is not configured. Set VITE_MEDIA_API in your environment.')
+      setLoadingItemUrl('')
       return
     }
 
@@ -186,7 +243,7 @@ export default function PlatformDownloadCard({
       const response = await fetch(apiEndpoint, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ url: trimmedUrl }),
+        body: JSON.stringify({ url: targetUrl }),
         signal: controller.signal,
       })
 
@@ -197,24 +254,30 @@ export default function PlatformDownloadCard({
         )
       }
 
+      if (data?.kind === 'profile') {
+        setProfileResult(data)
+        showToast(`${data.profile?.name || detected.name} profile loaded`)
+        return
+      }
+
       if (!data?.formats?.length) {
         throw new Error('NO_MEDIA')
       }
 
       setResult(data)
       setSelectedFormat(data.formats[0])
+      setActiveItemUrl(targetUrl)
 
-      const activePlatform = detected
       onHistoryAdd?.({
         id: Date.now(),
-        url: trimmedUrl,
-        platform: activePlatform.name,
-        platformId: activePlatform.id,
-        title: data.title || `${activePlatform.name} Media`,
+        url: targetUrl,
+        platform: detected.name,
+        platformId: detected.id,
+        title: data.title || `${detected.name} Media`,
         time: new Date().toLocaleString(),
       })
 
-      showToast(`${activePlatform.name} media ready`)
+      showToast(`${detected.name} media ready`)
     } catch (requestError) {
       if (requestError.name === 'AbortError') {
         setError('Request timed out. Verify that the backend server is running and try again.')
@@ -233,6 +296,7 @@ export default function PlatformDownloadCard({
       clearTimeout(timeoutId)
       clearInterval(progressTimerRef.current)
       setProgress(100)
+      setLoadingItemUrl('')
       resetTimerRef.current = setTimeout(() => {
         setLoading(false)
         setProgress(0)
@@ -259,6 +323,8 @@ export default function PlatformDownloadCard({
 
     showToast('Your file is on its way!')
   }
+
+  const copyTargetUrl = activeItemUrl || normalizedUrl || url
 
   return (
     <article
@@ -289,7 +355,7 @@ export default function PlatformDownloadCard({
             <span className="rounded-full bg-emerald-100 px-3 py-1 text-xs font-semibold text-emerald-700 dark:bg-emerald-500/20 dark:text-emerald-300">
               {platform.id === 'all'
                 ? `Detected: ${detectedUrlPlatform.name}`
-                : `Valid ${platform.name} URL`}
+                : `Valid ${platform.name} Input`}
             </span>
           )}
       </div>
@@ -300,8 +366,9 @@ export default function PlatformDownloadCard({
 
           <input
             ref={inputRef}
-            type="url"
-            aria-label={`${platform.name} media URL`}
+            type="text"
+            inputMode="url"
+            aria-label={`${platform.name} media URL or username`}
             value={url}
             onChange={(event) => {
               setUrl(event.target.value)
@@ -310,7 +377,7 @@ export default function PlatformDownloadCard({
             }}
             onKeyDown={(event) => {
               if (event.key === 'Enter' && !loading) {
-                handleInspect()
+                runInspect(url)
               }
             }}
             placeholder={platform.placeholder}
@@ -336,11 +403,11 @@ export default function PlatformDownloadCard({
 
           <button
             type="button"
-            onClick={handleInspect}
+            onClick={() => runInspect(url)}
             disabled={loading}
             className={`flex flex-1 items-center justify-center gap-2 rounded-2xl bg-gradient-to-r ${platform.grad} px-5 py-3 text-sm font-bold text-white shadow-md transition hover:opacity-95 disabled:opacity-70 sm:flex-none`}
           >
-            {loading ? (
+            {loading && !loadingItemUrl ? (
               <>
                 <Loader2 className="animate-spin" size={16} />
                 Fetching
@@ -348,7 +415,7 @@ export default function PlatformDownloadCard({
             ) : (
               <>
                 <Download size={16} />
-                Download
+                Fetch
               </>
             )}
           </button>
@@ -375,7 +442,7 @@ export default function PlatformDownloadCard({
             <button
               type="button"
               onClick={() => {
-                const moveUrl = url.trim()
+                const moveUrl = normalizedUrl || url.trim()
                 clearCard()
                 onJumpToPlatform(mismatchPlatform.id, moveUrl)
               }}
@@ -390,6 +457,20 @@ export default function PlatformDownloadCard({
 
       {result && !loading && (
         <div className="mt-4 rounded-2xl border border-slate-200/80 bg-slate-50/70 p-3.5 sm:p-4 dark:border-white/10 dark:bg-black/20">
+          {profileResult && (
+            <button
+              type="button"
+              onClick={() => {
+                setResult(null)
+                setPreviewOpen(false)
+              }}
+              className="mb-3 inline-flex items-center gap-1 text-xs font-bold text-violet-600 hover:underline dark:text-violet-400"
+            >
+              <ArrowLeft size={13} />
+              Back to {profileResult.profile?.name || 'Profile'} posts
+            </button>
+          )}
+
           {previewOpen && previewUrl && (
             <div className="mb-3.5 overflow-hidden rounded-2xl border border-slate-200 bg-black/95 dark:border-white/10">
               <div className="flex items-center justify-between bg-slate-900/85 px-3 py-2 text-xs font-medium text-white">
@@ -508,7 +589,7 @@ export default function PlatformDownloadCard({
 
                 <button
                   type="button"
-                  onClick={() => onCopy?.(url)}
+                  onClick={() => onCopy?.(copyTargetUrl)}
                   className="flex items-center gap-1.5 rounded-xl border border-slate-200 bg-white px-3.5 py-2.5 text-sm font-medium dark:border-white/10 dark:bg-white/5"
                 >
                   <Copy size={15} />
@@ -517,6 +598,144 @@ export default function PlatformDownloadCard({
               </div>
             </div>
           </div>
+        </div>
+      )}
+
+      {profileResult && !result && (
+        <div className="mt-4 space-y-4 rounded-2xl border border-slate-200/80 bg-slate-50/70 p-4 dark:border-white/10 dark:bg-black/20">
+          <div className="flex flex-col gap-4 sm:flex-row sm:items-center">
+            {profileResult.profile?.avatar ? (
+              <img
+                src={profileResult.profile.avatar}
+                alt={profileResult.profile.name || 'Profile avatar'}
+                referrerPolicy="no-referrer"
+                className="h-20 w-20 shrink-0 rounded-full border-2 border-white object-cover shadow-md dark:border-white/20"
+              />
+            ) : (
+              <div className="grid h-20 w-20 shrink-0 place-items-center rounded-full bg-violet-100 text-violet-600 dark:bg-violet-500/20 dark:text-violet-300">
+                <User size={28} />
+              </div>
+            )}
+
+            <div className="min-w-0 flex-1">
+              <div className="flex flex-wrap items-center gap-2">
+                <h3 className="text-base font-extrabold sm:text-lg">
+                  {profileResult.profile?.name}
+                </h3>
+                {profileResult.profile?.username && (
+                  <span className="rounded-full bg-slate-200/80 px-2.5 py-0.5 text-xs font-semibold text-slate-700 dark:bg-white/10 dark:text-slate-300">
+                    {profileResult.profile.username}
+                  </span>
+                )}
+              </div>
+
+              {(profileResult.profile?.followers || profileResult.profile?.postsCount) && (
+                <div className="mt-1 flex flex-wrap gap-3 text-xs font-semibold text-slate-500 dark:text-slate-400">
+                  {profileResult.profile.followers ? (
+                    <span>{formatCompactCount(profileResult.profile.followers)} Followers</span>
+                  ) : null}
+                  {profileResult.profile.postsCount ? (
+                    <span>{formatCompactCount(profileResult.profile.postsCount)} Posts</span>
+                  ) : null}
+                </div>
+              )}
+
+              {profileResult.profile?.bio && (
+                <p className="mt-1.5 line-clamp-2 text-xs text-slate-600 dark:text-slate-300">
+                  {profileResult.profile.bio}
+                </p>
+              )}
+            </div>
+
+            {profileResult.profile?.avatar && (
+              <a
+                href={profileResult.profile.avatar}
+                target="_blank"
+                rel="noopener noreferrer"
+                className="inline-flex shrink-0 items-center gap-1.5 rounded-xl border border-slate-200 bg-white px-3 py-2 text-xs font-bold text-slate-700 hover:bg-slate-50 dark:border-white/10 dark:bg-white/10 dark:text-slate-200"
+              >
+                <ExternalLink size={13} />
+                Profile Pic
+              </a>
+            )}
+          </div>
+
+          {profileResult.note && (
+            <p className="rounded-xl border border-amber-200 bg-amber-50 px-3 py-2 text-xs font-medium text-amber-800 dark:border-amber-500/20 dark:bg-amber-500/10 dark:text-amber-200">
+              {profileResult.note}
+            </p>
+          )}
+
+          {profileResult.items?.length > 0 && (
+            <div>
+              <p className="mb-2.5 text-xs font-bold uppercase tracking-wider text-slate-500 dark:text-slate-400">
+                Public Posts ({profileResult.items.length})
+              </p>
+
+              <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-3">
+                {profileResult.items.map((item) => {
+                  const isItemLoading = loading && loadingItemUrl === item.url
+                  return (
+                    <div
+                      key={item.id}
+                      className="flex flex-col overflow-hidden rounded-2xl border border-slate-200 bg-white dark:border-white/10 dark:bg-white/[0.04]"
+                    >
+                      <div className="relative aspect-video w-full bg-slate-100 dark:bg-black/30">
+                        {item.thumbnail ? (
+                          <img
+                            src={item.thumbnail}
+                            alt={item.title}
+                            referrerPolicy="no-referrer"
+                            className="h-full w-full object-cover"
+                          />
+                        ) : (
+                          <div className="grid h-full w-full place-items-center text-slate-400">
+                            {item.isVideo ? <Film size={22} /> : <ImageIcon size={22} />}
+                          </div>
+                        )}
+
+                        <span className="absolute left-2 top-2 inline-flex items-center gap-1 rounded-full bg-black/70 px-2 py-0.5 text-[10px] font-bold text-white">
+                          {item.isVideo ? <Film size={10} /> : <ImageIcon size={10} />}
+                          {item.type}
+                        </span>
+
+                        {item.duration && (
+                          <span className="absolute bottom-2 right-2 rounded bg-black/75 px-1.5 py-0.5 text-[10px] font-semibold text-white">
+                            {item.duration}
+                          </span>
+                        )}
+                      </div>
+
+                      <div className="flex flex-1 flex-col justify-between p-3">
+                        <p className="line-clamp-2 text-xs font-semibold text-slate-800 dark:text-slate-200">
+                          {item.title}
+                        </p>
+
+                        <button
+                          type="button"
+                          disabled={loading}
+                          onClick={() => runInspect(item.url, { keepProfile: true })}
+                          className={`mt-2.5 flex w-full items-center justify-center gap-1.5 rounded-xl bg-gradient-to-r ${platform.grad} px-3 py-2 text-xs font-bold text-white transition hover:opacity-95 disabled:opacity-60`}
+                        >
+                          {isItemLoading ? (
+                            <>
+                              <Loader2 size={13} className="animate-spin" />
+                              Loading...
+                            </>
+                          ) : (
+                            <>
+                              <Download size={13} />
+                              Get Download
+                            </>
+                          )}
+                        </button>
+                      </div>
+                    </div>
+                  )
+                })}
+              </div>
+            </div>
+          )}
         </div>
       )}
     </article>

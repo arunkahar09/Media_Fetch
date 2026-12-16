@@ -17,7 +17,7 @@ const inFlightInspects = new Map()
 async function getCachedInspect(url) {
   if (redis && redis.status === 'ready') {
     try {
-      const cached = await redis.get(`inspect:v6:${url}`)
+      const cached = await redis.get(`inspect:v7:${url}`)
       if (cached) return JSON.parse(cached)
     } catch {
       // Ignore cache read errors
@@ -35,7 +35,7 @@ async function getCachedInspect(url) {
 async function setCachedInspect(url, data) {
   if (redis && redis.status === 'ready') {
     try {
-      await redis.set(`inspect:v6:${url}`, JSON.stringify(data), 'EX', 600)
+      await redis.set(`inspect:v7:${url}`, JSON.stringify(data), 'EX', 600)
       return
     } catch {
       // Ignore cache write errors
@@ -74,6 +74,10 @@ async function inspectController(req, res) {
     }
     data = await pending
     await setCachedInspect(url, data)
+  }
+
+  if (data?.kind === 'profile') {
+    return res.json(data)
   }
 
   const saved = await prisma.mediaRequest.create({

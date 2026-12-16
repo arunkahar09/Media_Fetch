@@ -10,6 +10,92 @@ function extractTweetId(url) {
   return match ? match[1] : ''
 }
 
+function extractXUsername(url) {
+  try {
+    const pathname = new URL(url).pathname.replace(/\/+$/, '') || '/'
+    if (pathname === '/' || /\/status\//i.test(pathname)) return ''
+    const match = pathname.match(/^\/([A-Za-z0-9_]{1,30})(?:\/(?:media|with_replies|likes|highlights))?$/i)
+    return match ? match[1] : ''
+  } catch {
+    return ''
+  }
+}
+
+async function inspectXProfile(username) {
+  const profileUrl = `https://x.com/${encodeURIComponent(username)}`
+  const endpoint = `https://syndication.twimg.com/srv/timeline-profile/screen-name/${encodeURIComponent(username)}`
+
+  try {
+    const response = await fetch(endpoint, {
+      headers: {
+        'User-Agent': BROWSER_USER_AGENT,
+        Accept: 'text/html,application/xhtml+xml',
+      },
+      signal: AbortSignal.timeout(5500),
+    })
+
+    if (response.ok) {
+      const html = await response.text()
+      const nextMatch = html.match(/<script[^>]+id=["']__NEXT_DATA__["'][^>]*>([\s\S]*?)<\/script>/i)
+      if (nextMatch?.[1]) {
+        const nextData = JSON.parse(nextMatch[1])
+        const entries = nextData?.props?.pageProps?.timeline?.entries || []
+        const userEntry = entries.find((e) => e?.content?.tweet?.user)?.content?.tweet?.user
+
+        const items = entries
+          .map((e) => e?.content?.tweet)
+          .filter((t) => t?.id_str && (t?.extended_entities?.media?.length || t?.entities?.media?.length))
+          .slice(0, 12)
+          .map((t) => {
+            const mediaList = t.extended_entities?.media || t.entities?.media || []
+            const firstMedia = mediaList[0] || {}
+            const isVideo = firstMedia.type === 'video' || firstMedia.type === 'animated_gif'
+            const screenName = t.user?.screen_name || username
+            return {
+              id: t.id_str,
+              title: String(t.full_text || t.text || 'X Post').replace(/https:\/\/t\.co\/\S+/g, '').trim().slice(0, 140) || 'X Post',
+              url: `https://x.com/${screenName}/status/${t.id_str}`,
+              thumbnail: firstMedia.media_url_https || '',
+              isVideo,
+              type: firstMedia.type === 'animated_gif' ? 'GIF' : isVideo ? 'Video' : 'Photo',
+              duration: '',
+            }
+          })
+
+        if (userEntry || items.length > 0) {
+          return {
+            kind: 'profile',
+            platform: 'X / Twitter',
+            title: userEntry?.name || `@${username}`,
+            profile: {
+              name: userEntry?.name || username,
+              username: `@${userEntry?.screen_name || username}`,
+              bio: String(userEntry?.description || '').slice(0, 260),
+              avatar: (userEntry?.profile_image_url_https || '').replace('_normal.', '_400x400.'),
+              followers: userEntry?.followers_count ?? null,
+              postsCount: items.length,
+              url: profileUrl,
+            },
+            items,
+            note:
+              items.length === 0
+                ? 'No recent public media posts returned for this X profile.'
+                : '',
+          }
+        }
+      }
+    }
+  } catch {
+    // Fall through to honest error below
+  }
+
+  const err = new Error(
+    `Could not load public X timeline for "@${username}". Paste an individual X post/status link instead.`,
+  )
+  err.status = 502
+  throw err
+}
+
 function buildSyndicationToken(tweetId) {
   return ((Number(tweetId) / 1e15) * Math.PI).toString(36).replace(/(0+|\.)/g, '')
 }
@@ -105,6 +191,11 @@ async function inspectViaSyndication(url) {
 }
 
 async function inspect(url, platform) {
+  const username = extractXUsername(url)
+  if (username) {
+    return inspectXProfile(username)
+  }
+
   try {
     const fastData = await inspectViaSyndication(url)
     if (fastData) return fastData

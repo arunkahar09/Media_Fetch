@@ -1080,6 +1080,105 @@ async function downloadWithYtDlp(sourceUrl, outputPath, options = {}) {
   }
 }
 
+function formatDurationLabel(seconds) {
+  const total = Math.round(Number(seconds) || 0)
+  if (total <= 0) return ''
+  const mins = Math.floor(total / 60)
+  const secs = total % 60
+  return `${mins}:${String(secs).padStart(2, '0')}`
+}
+
+async function inspectPlaylistWithYtDlp(url, platform, limit = 12) {
+  const ytDlp = resolveYtDlpPath()
+  let stdout
+  try {
+    const result = await runLimitedSubprocess(() =>
+      execFileAsync(
+        ytDlp,
+        [
+          '--flat-playlist',
+          '--dump-single-json',
+          '--no-warnings',
+          '--playlist-end',
+          String(limit),
+          '--socket-timeout',
+          '10',
+          ...getCommonYtDlpArgs(),
+          url,
+        ],
+        { timeout: 22000, maxBuffer: 10 * 1024 * 1024 },
+      ),
+    )
+    stdout = result.stdout
+  } catch (error) {
+    throw mapYtDlpError(error)
+  }
+
+  let info
+  try {
+    info = JSON.parse(stdout)
+  } catch {
+    const err = new Error('Unexpected response while loading profile/playlist.')
+    err.status = 502
+    throw err
+  }
+
+  const rawEntries = Array.isArray(info?.entries) ? info.entries : []
+  const items = rawEntries
+    .filter((e) => e && (isHttpUrl(e.url) || isHttpUrl(e.webpage_url) || e.id))
+    .slice(0, limit)
+    .map((e, idx) => {
+      let itemUrl = e.webpage_url || e.url || ''
+      if (!isHttpUrl(itemUrl) && platform?.id === 'youtube' && e.id) {
+        itemUrl = `https://www.youtube.com/watch?v=${e.id}`
+      }
+      const thumbList = Array.isArray(e.thumbnails) ? e.thumbnails : []
+      const bestThumb =
+        (thumbList[thumbList.length - 1]?.url && isHttpUrl(thumbList[thumbList.length - 1].url)
+          ? thumbList[thumbList.length - 1].url
+          : '') ||
+        (isHttpUrl(e.thumbnail) ? e.thumbnail : '') ||
+        (platform?.id === 'youtube' && e.id ? `https://i.ytimg.com/vi/${e.id}/hqdefault.jpg` : '')
+
+      return {
+        id: String(e.id || idx + 1),
+        title: String(e.title || `${platform?.name || 'Media'} #${idx + 1}`).slice(0, 140),
+        url: itemUrl,
+        thumbnail: bestThumb,
+        isVideo: true,
+        type: /\/shorts\//i.test(itemUrl) ? 'Short' : 'Video',
+        duration: formatDurationLabel(e.duration),
+      }
+    })
+    .filter((item) => isHttpUrl(item.url))
+
+  const thumbs = Array.isArray(info?.thumbnails) ? info.thumbnails : []
+  const profileAvatar =
+    (thumbs[thumbs.length - 1]?.url && isHttpUrl(thumbs[thumbs.length - 1].url)
+      ? thumbs[thumbs.length - 1].url
+      : '') ||
+    items[0]?.thumbnail ||
+    ''
+
+  const name = String(info?.channel || info?.uploader || info?.title || `${platform?.name} Profile`).slice(0, 120)
+
+  return {
+    kind: 'profile',
+    platform: platform?.name || 'Media',
+    title: name,
+    profile: {
+      name,
+      username: info?.uploader_id || info?.channel_id || '',
+      bio: String(info?.description || '').slice(0, 260),
+      avatar: profileAvatar,
+      followers: info?.channel_follower_count || null,
+      postsCount: info?.playlist_count || items.length,
+      url: info?.webpage_url || url,
+    },
+    items,
+  }
+}
+
 module.exports = {
   BROWSER_USER_AGENT,
   CHUNK_SIZE_BYTES,
@@ -1092,5 +1191,6 @@ module.exports = {
   extractFormats,
   inspectPublicPageFallback,
   inspectWithYtDlp,
+  inspectPlaylistWithYtDlp,
   downloadWithYtDlp,
 }

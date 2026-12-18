@@ -69,6 +69,7 @@ export default function PlatformDownloadCard({
 }) {
   const [url, setUrl] = useState('')
   const [loading, setLoading] = useState(false)
+  const [preparing, setPreparing] = useState(false)
   const [loadingItemUrl, setLoadingItemUrl] = useState('')
   const [progress, setProgress] = useState(0)
   const [error, setError] = useState('')
@@ -335,9 +336,17 @@ export default function PlatformDownloadCard({
     }
   }
 
-  const downloadSelected = () => {
-    if (!selectedFormat?.id) {
-      showToast('Invalid download format', 'error')
+  const triggerBrowserSave = (downloadEndpoint) => {
+    const link = document.createElement('a')
+    link.href = downloadEndpoint
+    document.body.appendChild(link)
+    link.click()
+    link.remove()
+  }
+
+  const downloadSelected = async () => {
+    if (!selectedFormat?.id || preparing) {
+      if (!selectedFormat?.id) showToast('Invalid download format', 'error')
       return
     }
 
@@ -346,13 +355,42 @@ export default function PlatformDownloadCard({
       `/download/${selectedFormat.id}`,
     )
 
-    const link = document.createElement('a')
-    link.href = downloadEndpoint
-    document.body.appendChild(link)
-    link.click()
-    link.remove()
+    const prepareEndpoint = apiEndpoint.replace(
+      /\/inspect\/?$/,
+      `/prepare/${selectedFormat.id}`,
+    )
 
-    showToast('Your file is on its way!')
+    setPreparing(true)
+    setError('')
+    const controller = new AbortController()
+    const timeoutId = setTimeout(() => controller.abort(), 180000)
+
+    try {
+      const response = await fetch(prepareEndpoint, {
+        method: 'POST',
+        signal: controller.signal,
+      })
+      const data = await response.json().catch(() => null)
+      if (!response.ok) {
+        throw new Error(
+          typeof data?.error === 'string' && data.error
+            ? data.error
+            : 'Could not prepare this format. Try another format.',
+        )
+      }
+
+      triggerBrowserSave(downloadEndpoint)
+      showToast(data?.direct ? 'Download started!' : 'Ready! Your file download has started.')
+    } catch (prepareError) {
+      if (prepareError.name === 'AbortError') {
+        setError('Server processing timed out for this format. Try a direct format or another quality.')
+      } else {
+        setError(prepareError.message || 'Could not prepare this download. Try again.')
+      }
+    } finally {
+      clearTimeout(timeoutId)
+      setPreparing(false)
+    }
   }
 
   const copyTargetUrl = activeItemUrl || normalizedUrl || url
@@ -593,9 +631,13 @@ export default function PlatformDownloadCard({
                 {result.formats.map((format, index) => (
                   <button
                     type="button"
+                    disabled={preparing}
                     key={`${format.label || 'format'}-${format.quality || ''}-${index}`}
-                    onClick={() => setSelectedFormat(format)}
-                    className={`rounded-full border px-3 py-1.5 text-xs font-semibold sm:text-sm ${
+                    onClick={() => {
+                      setSelectedFormat(format)
+                      setError('')
+                    }}
+                    className={`rounded-full border px-3 py-1.5 text-xs font-semibold disabled:opacity-60 sm:text-sm ${
                       selectedFormat === format
                         ? 'border-violet-600 bg-violet-600 text-white'
                         : 'border-slate-200 bg-white dark:border-white/10 dark:bg-white/5'
@@ -611,11 +653,22 @@ export default function PlatformDownloadCard({
                 <button
                   type="button"
                   onClick={downloadSelected}
-                  disabled={!selectedFormat?.id}
+                  disabled={!selectedFormat?.id || preparing}
                   className="flex flex-1 items-center justify-center gap-2 rounded-xl bg-slate-900 py-2.5 text-sm font-bold text-white disabled:opacity-60 dark:bg-white dark:text-slate-900"
                 >
-                  <Download size={16} />
-                  Download {selectedFormat?.label}
+                  {preparing ? (
+                    <>
+                      <Loader2 size={16} className="animate-spin" />
+                      {selectedFormat?.direct
+                        ? `Starting ${selectedFormat?.label}...`
+                        : `Preparing ${selectedFormat?.label}...`}
+                    </>
+                  ) : (
+                    <>
+                      <Download size={16} />
+                      Download {selectedFormat?.label}
+                    </>
+                  )}
                 </button>
 
                 <button
@@ -627,6 +680,16 @@ export default function PlatformDownloadCard({
                   Copy
                 </button>
               </div>
+
+              {selectedFormat && (
+                <p className="mt-2 text-[11px] text-slate-500 dark:text-slate-400">
+                  {preparing
+                    ? 'Downloading & processing on server first — browser download will start automatically once ready.'
+                    : selectedFormat.direct
+                      ? 'Instant direct stream — browser download starts immediately.'
+                      : 'Processed on server (merge / convert / resize) — prepares before browser save starts.'}
+                </p>
+              )}
             </div>
           </div>
         </div>

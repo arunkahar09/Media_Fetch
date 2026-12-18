@@ -49,6 +49,7 @@ function runLimitedSubprocess(taskFn) {
 }
 
 let cachedFfmpegPath = null
+let cachedFfprobePath = null
 let cachedYtDlpPath = null
 const cachedCookieFiles = new Map()
 
@@ -148,6 +149,26 @@ function resolveFfmpegPath() {
     return found
   }
   return 'ffmpeg'
+}
+
+function resolveFfprobePath() {
+  if (process.env.FFPROBE_PATH?.trim()) {
+    return process.env.FFPROBE_PATH.trim()
+  }
+  if (cachedFfprobePath && fs.existsSync(cachedFfprobePath)) {
+    return cachedFfprobePath
+  }
+
+  const ffmpegDir = cachedFfmpegPath ? path.dirname(cachedFfmpegPath) : ''
+  const found = findWindowsBinary('Gyan.FFmpeg', 'ffprobe.exe', [
+    ffmpegDir ? path.join(ffmpegDir, 'ffprobe.exe') : '',
+    path.join('C:', 'ffmpeg', 'bin', 'ffprobe.exe'),
+  ])
+  if (found) {
+    cachedFfprobePath = found
+    return found
+  }
+  return 'ffprobe'
 }
 
 function getFfmpegLocationArgs() {
@@ -256,13 +277,12 @@ function getPlatformCookieHeader(platformId, targetUrl = '') {
 
 function getCommonYtDlpArgs(platformOrUrl = '') {
   const platformId = normalizePlatformId(platformOrUrl)
-  const args = [
-    '--force-ipv4',
-    // Deno in Docker is auto-detected. Explicit Node covers local/Windows
-    // runs and images where Deno is absent. Node 22+ is required by yt-dlp.
-    '--js-runtimes',
-    `node:${process.execPath}`,
-  ]
+  const args = ['--force-ipv4']
+  // Deno in Docker is auto-detected. Explicit Node is only needed for YouTube
+  // JS challenge extraction (use forward slashes for Windows yt-dlp compatibility).
+  if (!platformId || platformId === 'youtube') {
+    args.push('--js-runtimes', `node:${process.execPath.replace(/\\/g, '/')}`)
+  }
   const proxyUrl = platformEnv(platformId, 'PROXY')
   if (proxyUrl) args.push('--proxy', proxyUrl)
   const cookiesPath = resolveCookiesPath(platformId)
@@ -317,7 +337,11 @@ function isNonMediaContentType(contentType) {
     ct.includes('text/html') ||
     ct.includes('application/xhtml') ||
     ct.includes('application/json') ||
-    ct.includes('text/plain')
+    ct.includes('text/plain') ||
+    ct.includes('text/xml') ||
+    ct.includes('application/xml') ||
+    ct.includes('application/dash+xml') ||
+    ct.includes('mpegurl')
   )
 }
 
@@ -325,10 +349,12 @@ async function downloadDirectUrlToFile(mediaUrl, destPath) {
   const isRangeCdn = /googlevideo\.com/i.test(mediaUrl)
 
   if (!isRangeCdn) {
+    const connectController = new AbortController()
+    const connectTimer = setTimeout(() => connectController.abort(), 12000)
     const res = await fetch(mediaUrl, {
       headers: getStreamHeaders(mediaUrl),
-      signal: AbortSignal.timeout(45000),
-    })
+      signal: connectController.signal,
+    }).finally(() => clearTimeout(connectTimer))
     if (!res.ok || !res.body) {
       res.body?.cancel().catch(() => {})
       throw new Error(`HTTP ${res.status}`)
@@ -630,15 +656,20 @@ function extractFormats(info) {
   const byHeight = new Map()
   for (const item of videoFormats) {
     const h = getVideoHeight(item)
-    const key = h || `unknown-${item.format_id || item.url}`
+    const key = h || 'standard'
     const hasAudio = Boolean(item.acodec && item.acodec !== 'none')
     const score =
       (isH264Codec(item.vcodec) ? 1_000_000 : 0) +
       (item.ext === 'mp4' ? 100_000 : 0) +
-      (hasAudio ? 10_000 : 0) +
+      (hasAudio ? 50_000 : 0) +
       Number(item.tbr || item.vbr || 0)
     const previous = byHeight.get(key)
     if (!previous || score > previous.score) byHeight.set(key, { item, score, h })
+  }
+
+  // Drop height-less "Standard" placeholder entries whenever real resolutions exist.
+  if (byHeight.size > 1 && byHeight.has('standard')) {
+    byHeight.delete('standard')
   }
 
   const videoEntries = [...byHeight.values()]
@@ -646,9 +677,14 @@ function extractFormats(info) {
     .map(({ item, h }) => {
       const hasAudio = Boolean(item.acodec && item.acodec !== 'none')
       const fmtId = item.format_id || 'bv*'
+      const isDirectSegmentFile =
+        item.protocol !== 'http_dash_segments' &&
+        !/\.(mpd|m3u8)(\?|$)/i.test(item.url || '') &&
+        bestAudio?.protocol !== 'http_dash_segments' &&
+        !/\.(mpd|m3u8)(\?|$)/i.test(bestAudio?.url || '')
       const url = hasAudio
         ? item.url
-        : isHttpUrl(item.url) && isHttpUrl(bestAudio?.url)
+        : isDirectSegmentFile && isHttpUrl(item.url) && isHttpUrl(bestAudio?.url)
           ? `ytdlp-merge://${encodeURIComponent(fmtId)}|${encodeURIComponent(item.url)}|${encodeURIComponent(bestAudio.url)}`
           : `ytdlp-merge://${encodeURIComponent(fmtId)}`
       return {
@@ -772,6 +808,10 @@ function mapYtDlpError(error) {
   }
 
   if (error?.killed || error?.signal === 'SIGTERM') {
+    const tail = String(error?.stderr || error?.message || '')
+      .replace(/((?:https?|socks\d?):\/\/)([^:@\s]+):([^@\s]+)@/gi, '$1***:***@')
+      .slice(-400)
+    console.error('yt-dlp/ffmpeg subprocess timed out (SIGTERM):', tail)
     const err = new Error('Media lookup timed out. Please try again.')
     err.status = 504
     return err
@@ -833,12 +873,14 @@ async function inspectWithYtDlp(url, platform, options = {}) {
           '--no-warnings',
           '--skip-download',
           '--no-check-formats',
+          '--extractor-retries',
+          '1',
           '--socket-timeout',
           '8',
           ...getCommonYtDlpArgs(platform?.id || url),
           url,
         ],
-        { timeout: 22000, maxBuffer: 10 * 1024 * 1024 },
+        { timeout: 35000, maxBuffer: 10 * 1024 * 1024 },
       ),
     )
     stdout = result.stdout
@@ -939,7 +981,7 @@ async function convertToMp3WithFfmpeg(inputSource, outputPath) {
           '2',
           outputPath,
         ],
-        { timeout: 90000, maxBuffer: 5 * 1024 * 1024 },
+        { timeout: 180000, maxBuffer: 5 * 1024 * 1024 },
       ),
     )
   } catch (error) {
@@ -992,7 +1034,7 @@ async function scaleVideoWithFfmpeg(inputSource, targetHeight, outputPath) {
           '+faststart',
           outputPath,
         ],
-        { timeout: 120000, maxBuffer: 5 * 1024 * 1024 },
+        { timeout: 240000, maxBuffer: 5 * 1024 * 1024 },
       ),
     )
   } catch (error) {
@@ -1010,8 +1052,8 @@ async function scaleVideoWithFfmpeg(inputSource, targetHeight, outputPath) {
 
 async function muxDirectStreamsWithFfmpeg(videoPath, audioPath, outputPath) {
   const ffmpeg = resolveFfmpegPath()
-  try {
-    await runLimitedSubprocess(() =>
+  const runMux = (codecArgs) =>
+    runLimitedSubprocess(() =>
       execFileAsync(
         ffmpeg,
         [
@@ -1020,15 +1062,17 @@ async function muxDirectStreamsWithFfmpeg(videoPath, audioPath, outputPath) {
           videoPath,
           '-i',
           audioPath,
-          '-c',
-          'copy',
+          ...codecArgs,
           '-movflags',
           '+faststart',
           outputPath,
         ],
-        { timeout: 90000, maxBuffer: 5 * 1024 * 1024 },
+        { timeout: 180000, maxBuffer: 5 * 1024 * 1024 },
       ),
     )
+
+  try {
+    await runMux(['-c', 'copy'])
   } catch (error) {
     if (error?.code === 'ENOENT') {
       console.error('ffmpeg binary missing during HD muxing (Windows: winget install Gyan.FFmpeg).')
@@ -1036,7 +1080,11 @@ async function muxDirectStreamsWithFfmpeg(videoPath, audioPath, outputPath) {
       err.status = 503
       throw err
     }
-    throw error
+    try {
+      await runMux(['-c:v', 'copy', '-c:a', 'aac', '-b:a', '128k'])
+    } catch {
+      await runMux(['-c:v', 'libx264', '-preset', 'ultrafast', '-crf', '23', '-pix_fmt', 'yuv420p', '-c:a', 'aac', '-b:a', '128k'])
+    }
   }
 }
 
@@ -1098,7 +1146,7 @@ async function downloadWithYtDlp(sourceUrl, outputPath, options = {}) {
             rawVideoPath,
             sourceUrl,
           ],
-          { timeout: 120000, maxBuffer: 5 * 1024 * 1024 },
+          { timeout: 300000, maxBuffer: 5 * 1024 * 1024 },
         ),
       )
       await scaleVideoWithFfmpeg(rawVideoPath, scaleHeight, outputPath)
@@ -1149,7 +1197,7 @@ async function downloadWithYtDlp(sourceUrl, outputPath, options = {}) {
             rawAudioPath,
             sourceUrl,
           ],
-          { timeout: 120000, maxBuffer: 5 * 1024 * 1024 },
+          { timeout: 300000, maxBuffer: 5 * 1024 * 1024 },
         ),
       )
       await convertToMp3WithFfmpeg(rawAudioPath, outputPath)
@@ -1175,6 +1223,7 @@ async function downloadWithYtDlp(sourceUrl, outputPath, options = {}) {
       return
     } catch (err) {
       if (err?.status === 503) throw err
+      console.error('Fast merge failed, falling back to yt-dlp:', err?.stderr || err?.message)
       // Fall back to yt-dlp below if CDN stream expired or codec incompatible
     } finally {
       await Promise.all([
@@ -1219,7 +1268,7 @@ async function downloadWithYtDlp(sourceUrl, outputPath, options = {}) {
   try {
     await runLimitedSubprocess(() =>
       execFileAsync(ytDlp, args, {
-        timeout: 120000,
+        timeout: 300000,
         maxBuffer: 5 * 1024 * 1024,
       }),
     )
@@ -1344,15 +1393,16 @@ async function probeMediaDimensions(mediaUrl) {
   try {
     const { stdout } = await runLimitedSubprocess(() =>
       execFileAsync(
-        process.env.FFPROBE_PATH?.trim() || 'ffprobe',
+        resolveFfprobePath(),
         [
           '-v', 'error',
+          '-user_agent', BROWSER_USER_AGENT,
           '-select_streams', 'v:0',
           '-show_entries', 'stream=width,height,codec_name,r_frame_rate',
           '-of', 'json',
           mediaUrl,
         ],
-        { timeout: 12000, maxBuffer: 1024 * 1024 },
+        { timeout: 4500, maxBuffer: 1024 * 1024 },
       ),
     )
     const stream = JSON.parse(stdout)?.streams?.[0]

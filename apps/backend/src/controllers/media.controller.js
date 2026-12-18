@@ -200,6 +200,216 @@ function parseRangeStart(rangeHeader) {
   return match ? Number(match[1]) : null
 }
 
+const PREPARED_TTL_MS = 3 * 60 * 1000
+const preparedFiles = new Map()
+const inFlightPrepares = new Map()
+
+function clearPreparedEntry(formatId) {
+  const entry = preparedFiles.get(formatId)
+  if (!entry) return
+  clearTimeout(entry.timer)
+  preparedFiles.delete(formatId)
+  removeFileSafe(entry.filePath)
+}
+
+function storePreparedFile(formatId, filePath) {
+  clearPreparedEntry(formatId)
+  const timer = setTimeout(() => {
+    const current = preparedFiles.get(formatId)
+    if (current?.filePath === filePath) {
+      preparedFiles.delete(formatId)
+      removeFileSafe(filePath)
+    }
+  }, PREPARED_TTL_MS)
+  if (typeof timer.unref === 'function') timer.unref()
+  preparedFiles.set(formatId, { filePath, expiresAt: Date.now() + PREPARED_TTL_MS, timer })
+}
+
+async function takePreparedFile(formatId, keepForRange = false) {
+  const entry = preparedFiles.get(formatId)
+  if (!entry) return null
+  if (entry.expiresAt <= Date.now()) {
+    clearPreparedEntry(formatId)
+    return null
+  }
+  try {
+    await fsp.access(entry.filePath)
+  } catch {
+    clearPreparedEntry(formatId)
+    return null
+  }
+  if (!keepForRange) {
+    clearTimeout(entry.timer)
+    preparedFiles.delete(formatId)
+  }
+  return entry.filePath
+}
+
+function parseDownloadFormat(format, ext) {
+  const isMergeRequest = format.downloadUrl.startsWith('ytdlp-merge://')
+  const isMp3Request = format.downloadUrl.startsWith('ytdlp-audio://')
+  const isScaleRequest = format.downloadUrl.startsWith('ytdlp-scale://')
+  const isHls = /\.m3u8(\?|$)/i.test(format.downloadUrl)
+  const isRangeCdn = /googlevideo\.com/i.test(format.downloadUrl)
+  const isAudio = ext === 'mp3' || ext === 'm4a'
+
+  let mergeFormatId = ''
+  let mergeVideoUrl = ''
+  let mergeAudioUrl = ''
+  if (isMergeRequest) {
+    const mergePayload = format.downloadUrl.replace('ytdlp-merge://', '')
+    const [rawFmt = '', rawVid = '', rawAud = ''] = mergePayload.split('|')
+    mergeFormatId = decodeURIComponent(rawFmt)
+    try {
+      const decodedVid = rawVid ? decodeURIComponent(rawVid) : ''
+      const decodedAud = rawAud ? decodeURIComponent(rawAud) : ''
+      if (/^https?:\/\//i.test(decodedVid) && /^https?:\/\//i.test(decodedAud)) {
+        mergeVideoUrl = decodedVid
+        mergeAudioUrl = decodedAud
+      }
+    } catch {
+      // Ignore malformed optional merge URLs
+    }
+  }
+
+  const mp3Raw = isMp3Request
+    ? decodeURIComponent(format.downloadUrl.replace('ytdlp-audio://', ''))
+    : ''
+  const mp3SourceUrl = /^https?:\/\//i.test(mp3Raw) ? mp3Raw : ''
+
+  let scaleHeight = 0
+  let scaleSourceUrl = ''
+  if (isScaleRequest) {
+    const scalePayload = format.downloadUrl.replace('ytdlp-scale://', '')
+    const [rawH, rawSrc = ''] = scalePayload.split('|')
+    scaleHeight = Number(rawH) || 144
+    if (rawSrc) {
+      try {
+        const decoded = decodeURIComponent(rawSrc)
+        if (/^https?:\/\//i.test(decoded)) scaleSourceUrl = decoded
+      } catch {
+        // Ignore malformed optional scale source URL
+      }
+    }
+  }
+
+  const qMatch = String(format.quality || '').match(/(\d{2,4})p/i)
+  const preferredHeight =
+    !isMergeRequest && !isScaleRequest && !isAudio && qMatch ? Number(qMatch[1]) : 0
+
+  return {
+    isMergeRequest,
+    isMp3Request,
+    isScaleRequest,
+    isHls,
+    isRangeCdn,
+    isAudio,
+    needsServerProcessing: isMergeRequest || isMp3Request || isScaleRequest || isHls,
+    downloadOptions: {
+      isAudio,
+      mergeFormatId,
+      mergeVideoUrl,
+      mergeAudioUrl,
+      extractMp3: isMp3Request,
+      mp3SourceUrl,
+      scaleHeight,
+      scaleSourceUrl,
+      preferredHeight,
+    },
+  }
+}
+
+async function prepareTempFile(format, ext, parsed) {
+  const existing = await takePreparedFile(format.id, true)
+  if (existing) return existing
+
+  let pending = inFlightPrepares.get(format.id)
+  if (!pending) {
+    pending = (async () => {
+      await ensureTempDir()
+      const tempFilePath = path.join(TEMP_DIR, `${crypto.randomUUID()}.${ext}`)
+      try {
+        await downloadWithYtDlp(format.request.url, tempFilePath, parsed.downloadOptions)
+        storePreparedFile(format.id, tempFilePath)
+        return tempFilePath
+      } catch (err) {
+        await removeFileSafe(tempFilePath)
+        throw err
+      }
+    })().finally(() => {
+      inFlightPrepares.delete(format.id)
+    })
+    inFlightPrepares.set(format.id, pending)
+  }
+  return pending
+}
+
+async function isDirectUrlAlive(mediaUrl) {
+  const controller = new AbortController()
+  const timer = setTimeout(() => controller.abort(), 5000)
+  try {
+    const extra = /googlevideo\.com/i.test(mediaUrl) ? { Range: 'bytes=0-1' } : {}
+    const res = await fetch(mediaUrl, {
+      headers: getStreamHeaders(mediaUrl, extra),
+      signal: controller.signal,
+    })
+    res.body?.cancel().catch(() => {})
+    if (!res.ok) {
+      console.error('Direct URL probe returned HTTP', res.status)
+      return false
+    }
+    const ct = (res.headers.get('content-type') || '').toLowerCase()
+    if (
+      ct.includes('text/html') ||
+      ct.includes('application/xhtml') ||
+      ct.includes('application/json') ||
+      ct.includes('text/plain') ||
+      ct.includes('text/xml') ||
+      ct.includes('application/xml')
+    ) {
+      console.error('Direct URL probe returned non-media content-type:', ct)
+      return false
+    }
+    return true
+  } catch (err) {
+    console.error('Direct URL probe failed:', err?.message || err)
+    return false
+  } finally {
+    clearTimeout(timer)
+  }
+}
+
+async function prepareController(req, res) {
+  const formatId = Number(req.params.formatId)
+  if (!Number.isInteger(formatId) || formatId <= 0) {
+    return res.status(400).json({ error: 'Invalid format ID' })
+  }
+
+  const format = await prisma.mediaFormat.findUnique({
+    where: { id: formatId },
+    include: { request: true },
+  })
+  if (!format) {
+    return res.status(404).json({ error: 'Format not found' })
+  }
+
+  const ext = EXT_MAP[format.label.toLowerCase()] || 'mp4'
+  const parsed = parseDownloadFormat(format, ext)
+
+  if (!parsed.needsServerProcessing) {
+    const alive = await isDirectUrlAlive(format.downloadUrl)
+    if (alive) {
+      return res.json({ ready: true, direct: true })
+    }
+    if (['jpg', 'png', 'webp', 'gif'].includes(ext)) {
+      return res.status(502).json({ error: 'Failed to fetch image source' })
+    }
+  }
+
+  await prepareTempFile(format, ext, parsed)
+  return res.json({ ready: true, direct: false })
+}
+
 async function downloadController(req, res) {
   const formatId = Number(req.params.formatId)
   if (!Number.isInteger(formatId) || formatId <= 0) {
@@ -224,14 +434,24 @@ async function downloadController(req, res) {
     ext,
     isPreview ? 'inline' : 'attachment',
   )
-  const isMergeRequest = format.downloadUrl.startsWith('ytdlp-merge://')
-  const isMp3Request = format.downloadUrl.startsWith('ytdlp-audio://')
-  const isScaleRequest = format.downloadUrl.startsWith('ytdlp-scale://')
-  const isHls = /\.m3u8(\?|$)/i.test(format.downloadUrl)
-  const isRangeCdn = /googlevideo\.com/i.test(format.downloadUrl)
-  const isAudio = ext === 'mp3' || ext === 'm4a'
+  const parsed = parseDownloadFormat(format, ext)
+  const { isRangeCdn, needsServerProcessing } = parsed
 
-  if (!isMergeRequest && !isMp3Request && !isScaleRequest && !isHls) {
+  const earlyPrepared = await takePreparedFile(format.id, isPreview)
+  if (earlyPrepared) {
+    if (!isPreview) {
+      res.on('close', () => removeFileSafe(earlyPrepared))
+    }
+    res.setHeader('Content-Disposition', contentDisposition)
+    return res.sendFile(earlyPrepared, (sendErr) => {
+      if (!isPreview) removeFileSafe(earlyPrepared)
+      if (sendErr && !res.headersSent) {
+        res.status(500).json({ error: 'Failed to send downloaded file' })
+      }
+    })
+  }
+
+  if (!needsServerProcessing) {
     if (isRangeCdn) {
       let offset = requestedStart !== null ? requestedStart : 0
       const initialOffset = offset
@@ -327,7 +547,7 @@ async function downloadController(req, res) {
       }
     } else {
       const controller = new AbortController()
-      const connectTimer = setTimeout(() => controller.abort(), 5000)
+      const connectTimer = setTimeout(() => controller.abort(), 8000)
 
       try {
         const extraHeaders =
@@ -373,9 +593,12 @@ async function downloadController(req, res) {
             await pipeline(Readable.fromWeb(upstream.body), res)
             return
           }
+        } else {
+          console.error('Direct stream upstream rejected:', upstream.status)
         }
-      } catch {
+      } catch (streamErr) {
         clearTimeout(connectTimer)
+        console.error('Direct stream fetch failed:', streamErr?.message || streamErr)
         if (res.headersSent) {
           if (!res.destroyed) res.destroy()
           return
@@ -389,69 +612,34 @@ async function downloadController(req, res) {
     return res.status(502).json({ error: 'Failed to fetch image source' })
   }
 
+  const preparedPath = await takePreparedFile(format.id, isPreview)
+  if (preparedPath) {
+    if (!isPreview) {
+      res.on('close', () => removeFileSafe(preparedPath))
+    }
+    res.setHeader('Content-Disposition', contentDisposition)
+    return res.sendFile(preparedPath, (sendErr) => {
+      if (!isPreview) removeFileSafe(preparedPath)
+      if (sendErr && !res.headersSent) {
+        res.status(500).json({ error: 'Failed to send downloaded file' })
+      }
+    })
+  }
+
   await ensureTempDir()
   const tempFilePath = path.join(TEMP_DIR, `${crypto.randomUUID()}.${ext}`)
-  res.on('close', () => removeFileSafe(tempFilePath))
+  const cleanupTemp = () => {
+    if (!isPreview) removeFileSafe(tempFilePath)
+  }
+  res.on('close', cleanupTemp)
 
   try {
-    let mergeFormatId = ''
-    let mergeVideoUrl = ''
-    let mergeAudioUrl = ''
-    if (isMergeRequest) {
-      const mergePayload = format.downloadUrl.replace('ytdlp-merge://', '')
-      const [rawFmt = '', rawVid = '', rawAud = ''] = mergePayload.split('|')
-      mergeFormatId = decodeURIComponent(rawFmt)
-      try {
-        const decodedVid = rawVid ? decodeURIComponent(rawVid) : ''
-        const decodedAud = rawAud ? decodeURIComponent(rawAud) : ''
-        if (/^https?:\/\//i.test(decodedVid) && /^https?:\/\//i.test(decodedAud)) {
-          mergeVideoUrl = decodedVid
-          mergeAudioUrl = decodedAud
-        }
-      } catch {
-        // Ignore malformed optional merge URLs
-      }
-    }
-
-    const mp3Raw = isMp3Request
-      ? decodeURIComponent(format.downloadUrl.replace('ytdlp-audio://', ''))
-      : ''
-    const mp3SourceUrl = /^https?:\/\//i.test(mp3Raw) ? mp3Raw : ''
-    let scaleHeight = 0
-    let scaleSourceUrl = ''
-    if (isScaleRequest) {
-      const scalePayload = format.downloadUrl.replace('ytdlp-scale://', '')
-      const [rawH, rawSrc = ''] = scalePayload.split('|')
-      scaleHeight = Number(rawH) || 144
-      if (rawSrc) {
-        try {
-          const decoded = decodeURIComponent(rawSrc)
-          if (/^https?:\/\//i.test(decoded)) scaleSourceUrl = decoded
-        } catch {
-          // Ignore malformed optional scale source URL
-        }
-      }
-    }
-
-    const qMatch = String(format.quality || '').match(/(\d{2,4})p/i)
-    const preferredHeight =
-      !isMergeRequest && !isScaleRequest && !isAudio && qMatch ? Number(qMatch[1]) : 0
-
-    await downloadWithYtDlp(format.request.url, tempFilePath, {
-      isAudio,
-      mergeFormatId,
-      mergeVideoUrl,
-      mergeAudioUrl,
-      extractMp3: isMp3Request,
-      mp3SourceUrl,
-      scaleHeight,
-      scaleSourceUrl,
-      preferredHeight,
-    })
+    await downloadWithYtDlp(format.request.url, tempFilePath, parsed.downloadOptions)
+    if (isPreview) storePreparedFile(format.id, tempFilePath)
 
     res.setHeader('Content-Disposition', contentDisposition)
     return res.sendFile(tempFilePath, (sendErr) => {
-      removeFileSafe(tempFilePath)
+      cleanupTemp()
       if (sendErr && !res.headersSent) {
         res.status(500).json({ error: 'Failed to send downloaded file' })
       }
@@ -462,4 +650,4 @@ async function downloadController(req, res) {
   }
 }
 
-module.exports = { inspectController, historyController, downloadController }
+module.exports = { inspectController, historyController, prepareController, downloadController }

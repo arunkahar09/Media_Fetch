@@ -107,7 +107,7 @@ async function fetchInstagramHtml(targetUrl) {
         : {}),
     },
     redirect: 'follow',
-    signal: AbortSignal.timeout(5500),
+    signal: AbortSignal.timeout(4000),
   })
   if (!response.ok) return ''
   return response.text()
@@ -390,7 +390,7 @@ async function inspectViaEmbed(canonicalUrl) {
     }
   }
 
-  const dims = primaryVideo ? await probeMediaDimensions(primaryVideo) : null
+  const dims = primaryVideo && !height ? await probeMediaDimensions(primaryVideo) : null
   if (dims?.shortSide) height = dims.shortSide
   const videoEntries = primaryVideo
     ? [{

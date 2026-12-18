@@ -72,23 +72,28 @@ async function inspectViaHtml(url, options = {}) {
     extractMetaContent(html, 'twitter:title') ||
     'Facebook Media'
 
-  const videoEntries = []
-  for (const [mediaUrl, fallbackQuality] of [
+  const probeCandidates = [
     [hdUrl, 'HD'],
-    [sdUrl !== hdUrl ? sdUrl : '', 'SD'],
+    [sdUrl && sdUrl !== hdUrl ? sdUrl : '', 'SD'],
     [!hdUrl && !sdUrl && isHttpUrl(ogVideo) && !/\/embed\//i.test(ogVideo) ? ogVideo : '', 'Original'],
-  ]) {
-    if (!mediaUrl) continue
-    const dims = await probeMediaDimensions(mediaUrl)
-    videoEntries.push({
-      height: dims?.shortSide || 0,
-      width: dims?.width || null,
-      codec: dims?.codec || null,
-      label: 'MP4',
-      quality: dims ? `${dims.shortSide}p (${dims.width}×${dims.height})` : fallbackQuality,
-      url: mediaUrl,
-    })
-  }
+  ].filter(([mediaUrl]) => Boolean(mediaUrl))
+
+  const probed = await Promise.all(
+    probeCandidates.map(async ([mediaUrl, fallbackQuality]) => ({
+      mediaUrl,
+      fallbackQuality,
+      dims: await probeMediaDimensions(mediaUrl),
+    })),
+  )
+
+  const videoEntries = probed.map(({ mediaUrl, fallbackQuality, dims }) => ({
+    height: dims?.shortSide || 0,
+    width: dims?.width || null,
+    codec: dims?.codec || null,
+    label: 'MP4',
+    quality: dims ? `${dims.shortSide}p (${dims.width}×${dims.height})` : fallbackQuality,
+    url: mediaUrl,
+  }))
 
   if (videoEntries.length === 0) {
     const looksLikeLogin = /^log\s*in|^facebook$/i.test((ogTitle || '').trim())

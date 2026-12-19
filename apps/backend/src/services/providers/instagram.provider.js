@@ -84,6 +84,10 @@ async function getIgGuestSession(force = false, targetUrl = 'https://www.instagr
     mergeCookieStringIntoJar(jar, getPlatformCookieHeader('instagram', targetUrl))
 
     const html = await res.text()
+    if (!jar.has('csrftoken')) {
+      const htmlCsrf = html.match(/"csrf_token"\s*:\s*"([^"]+)"/)?.[1]
+      if (htmlCsrf) jar.set('csrftoken', htmlCsrf)
+    }
     const lsd =
       html.match(/\["LSD",\[\],\{"token":"([^"]+)"/)?.[1] ||
       html.match(/"l":"([^"]+)"/)?.[1] ||
@@ -331,16 +335,18 @@ function extractEmbedMedia(html) {
   return { videoUrls, displayUrls }
 }
 
-async function fetchInstagramHtml(targetUrl) {
+async function fetchInstagramHtml(targetUrl, cookieHeaderOverride = '') {
+  const cookieHeader = cookieHeaderOverride || getPlatformCookieHeader('instagram', targetUrl)
   const response = await fetch(targetUrl, {
     headers: {
       'User-Agent': BROWSER_USER_AGENT,
       Accept: 'text/html,application/xhtml+xml',
       'Accept-Language': 'en-US,en;q=0.9',
+      'Sec-Fetch-Site': 'none',
+      'Sec-Fetch-Mode': 'navigate',
+      'Sec-Fetch-Dest': 'document',
       Referer: 'https://www.instagram.com/',
-      ...(getPlatformCookieHeader('instagram', targetUrl)
-        ? { Cookie: getPlatformCookieHeader('instagram', targetUrl) }
-        : {}),
+      ...(cookieHeader ? { Cookie: cookieHeader } : {}),
     },
     redirect: 'follow',
     signal: AbortSignal.timeout(4000),
@@ -356,29 +362,41 @@ async function inspectPublicProfile(username, platform, options = {}) {
     return inspectPlaylistWithYtDlp(profileUrl, platform, options)
   }
 
-  // 1. Try Instagram public web_profile_info endpoint
+  let cookieHeader = getPlatformCookieHeader('instagram', profileUrl)
+
+  // 1. Try Instagram public web_profile_info endpoint (with cached guest session + optional server cookies)
   try {
+    const sess = await getIgGuestSession(false, profileUrl).catch(() => null)
+    if (sess?.jar?.size) {
+      cookieHeader = [...sess.jar].map(([k, v]) => `${k}=${v}`).join('; ')
+    }
+
     const apiRes = await fetch(
       `https://www.instagram.com/api/v1/users/web_profile_info/?username=${encodeURIComponent(username)}`,
       {
         headers: {
           'User-Agent': BROWSER_USER_AGENT,
-          Accept: 'application/json',
+          Accept: '*/*',
           'Accept-Language': 'en-US,en;q=0.9',
-          'x-ig-app-id': '936619743392459',
+          Origin: 'https://www.instagram.com',
           Referer: profileUrl,
-          ...(getPlatformCookieHeader('instagram', profileUrl)
-            ? { Cookie: getPlatformCookieHeader('instagram', profileUrl) }
-            : {}),
+          'Sec-Fetch-Site': 'same-origin',
+          'Sec-Fetch-Mode': 'cors',
+          'Sec-Fetch-Dest': 'empty',
+          'X-IG-App-ID': IG_APP_ID,
+          'X-ASBD-ID': '359341',
+          'X-IG-WWW-Claim': '0',
+          'X-Requested-With': 'XMLHttpRequest',
+          ...(sess?.jar?.get('csrftoken') ? { 'X-CSRFToken': sess.jar.get('csrftoken') } : {}),
+          ...(sess?.lsd ? { 'X-FB-LSD': sess.lsd } : {}),
+          ...(cookieHeader ? { Cookie: cookieHeader } : {}),
         },
-        signal: AbortSignal.timeout(5500),
+        signal: AbortSignal.timeout(5000),
       },
     )
 
-    if (apiRes.status === 404) {
-      const err = new Error(`Instagram user "@${username}" was not found.`)
-      err.status = 404
-      throw err
+    if (!apiRes.ok) {
+      console.warn(`[ig-profile] web_profile_info HTTP ${apiRes.status} for @${username}`)
     }
 
     if (apiRes.ok) {
@@ -467,17 +485,14 @@ async function inspectPublicProfile(username, platform, options = {}) {
     if (err?.status === 403 || err?.status === 404) throw err
   }
 
-  // 2. yt-dlp profile/playlist extraction. This is the path that can use
-  // INSTAGRAM_COOKIES_BASE64 / INSTAGRAM_PROXY and pagination.
-  try {
-    const playlist = await inspectPlaylistWithYtDlp(profileUrl, platform, options)
-    if (playlist.items.length) return playlist
-  } catch {
-    // Continue to OpenGraph profile info below.
+  // 2. Fallback: public HTML OpenGraph profile metadata (fast)
+  const html = await fetchInstagramHtml(profileUrl, cookieHeader).catch(() => '')
+  if (html && /sorry, this page isn.?t available|the link you followed may be broken/i.test(html)) {
+    const notFoundErr = new Error(`Instagram user "@${username}" was not found.`)
+    notFoundErr.status = 404
+    throw notFoundErr
   }
 
-  // 3. Fallback: public HTML OpenGraph profile metadata
-  const html = await fetchInstagramHtml(profileUrl).catch(() => '')
   if (html && !/\/accounts\/login/i.test(html)) {
     const ogTitle = extractMetaContent(html, 'og:title')
     const ogDesc = extractMetaContent(html, 'og:description')
@@ -485,7 +500,7 @@ async function inspectPublicProfile(username, platform, options = {}) {
       extractMetaContent(html, 'og:image:secure_url') ||
       extractMetaContent(html, 'og:image')
 
-    const looksLikeLogin = /^login\s*[•|-]/i.test(ogTitle || '')
+    const looksLikeLogin = /^login\s*[•|-]|page not found|^instagram$/i.test((ogTitle || '').trim())
     if (!looksLikeLogin && (ogTitle || isHttpUrl(ogImage))) {
       return {
         kind: 'profile',
@@ -505,6 +520,14 @@ async function inspectPublicProfile(username, platform, options = {}) {
         note: 'Full profile post browsing is temporarily limited by Instagram. Public profile info is shown above — paste an individual Reel or Post link to download media.',
       }
     }
+  }
+
+  // 3. yt-dlp profile/playlist extraction (primarily works when INSTAGRAM_COOKIES_BASE64 is configured)
+  try {
+    const playlist = await inspectPlaylistWithYtDlp(profileUrl, platform, options)
+    if (playlist.items.length) return playlist
+  } catch {
+    // Fall through to rate-limit error below.
   }
 
   const blockedErr = new Error(

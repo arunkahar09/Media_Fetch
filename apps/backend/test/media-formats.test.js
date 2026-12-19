@@ -6,6 +6,7 @@ const {
   getCommonYtDlpArgs,
   getPlatformCookieHeader,
 } = require('../src/services/providers/ytdlp.shared')
+const { mediaIdFromShortcode } = require('../src/services/providers/instagram.provider')
 
 test('all standard downgrade qualities are offered below source', () => {
   const formats = buildFormatList([
@@ -51,4 +52,9 @@ test('platform cookies are scoped to that platform', () => {
   } finally {
     delete process.env.INSTAGRAM_COOKIES_BASE64
   }
+})
+
+test('instagram shortcode converts accurately to media_id', () => {
+  assert.equal(mediaIdFromShortcode('B'), '1')
+  assert.equal(mediaIdFromShortcode('C4l6huEh5MU'), '3325321303791473428')
 })

@@ -161,11 +161,12 @@ export default function PlatformDownloadCard({
   const pasteFromClipboard = async () => {
     try {
       const text = await navigator.clipboard.readText()
-      if (text) {
-        setUrl(text.trim())
+      const cleaned = text.trim()
+      if (cleaned) {
+        setUrl(cleaned)
         setError('')
         setMismatchPlatform(null)
-        showToast(`Pasted into ${platform.name} box`)
+        runInspect(cleaned)
       } else {
         showToast('Clipboard is empty', 'error')
       }
@@ -271,19 +272,21 @@ export default function PlatformDownloadCard({
                 },
               }
             : data
-        setProfileResult((previous) =>
-          appendProfile && previous
-            ? {
-                ...normalized,
-                items: [
-                  ...(previous.items || []),
-                  ...(normalized.items || []).filter(
-                    (item) => !(previous.items || []).some((old) => old.id === item.id && old.url === item.url),
-                  ),
-                ],
-              }
-            : normalized,
-        )
+        setProfileResult((previous) => {
+          if (!appendProfile || !previous) return normalized
+          const seen = new Set(
+            (previous.items || []).map((old) => `${old.id}|${old.url}`),
+          )
+          return {
+            ...normalized,
+            items: [
+              ...(previous.items || []),
+              ...(normalized.items || []).filter(
+                (item) => !seen.has(`${item.id}|${item.url}`),
+              ),
+            ],
+          }
+        })
         showToast(
           appendProfile
             ? 'More posts loaded'
@@ -329,10 +332,8 @@ export default function PlatformDownloadCard({
       clearInterval(progressTimerRef.current)
       setProgress(100)
       setLoadingItemUrl('')
-      resetTimerRef.current = setTimeout(() => {
-        setLoading(false)
-        setProgress(0)
-      }, 350)
+      setLoading(false)
+      setProgress(0)
     }
   }
 
@@ -354,6 +355,12 @@ export default function PlatformDownloadCard({
       /\/inspect\/?$/,
       `/download/${selectedFormat.id}`,
     )
+
+    if (selectedFormat.direct) {
+      triggerBrowserSave(downloadEndpoint)
+      showToast('Download started!')
+      return
+    }
 
     const prepareEndpoint = apiEndpoint.replace(
       /\/inspect\/?$/,

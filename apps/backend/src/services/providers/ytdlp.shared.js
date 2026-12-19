@@ -26,7 +26,7 @@ const MAX_CONCURRENT_SUBPROCESSES = Math.max(
 let activeSubprocesses = 0
 const subprocessWaitQueue = []
 
-function runLimitedSubprocess(taskFn) {
+function runLimitedSubprocess(taskFn, priority = 1) {
   return new Promise((resolve, reject) => {
     const start = () => {
       activeSubprocesses += 1
@@ -36,14 +36,23 @@ function runLimitedSubprocess(taskFn) {
         .finally(() => {
           activeSubprocesses = Math.max(0, activeSubprocesses - 1)
           const next = subprocessWaitQueue.shift()
-          if (next) next()
+          if (next) next.start()
         })
     }
 
     if (activeSubprocesses < MAX_CONCURRENT_SUBPROCESSES) {
       start()
     } else {
-      subprocessWaitQueue.push(start)
+      // Priority insertion: 0 = inspect/probe (fastest), 1 = mux/mp3, 2 = heavy rescale
+      const item = { priority, start }
+      let insertAt = subprocessWaitQueue.length
+      for (let i = 0; i < subprocessWaitQueue.length; i += 1) {
+        if (subprocessWaitQueue[i].priority > priority) {
+          insertAt = i
+          break
+        }
+      }
+      subprocessWaitQueue.splice(insertAt, 0, item)
     }
   })
 }
@@ -864,24 +873,26 @@ async function inspectWithYtDlp(url, platform, options = {}) {
 
   let stdout
   try {
-    const result = await runLimitedSubprocess(() =>
-      execFileAsync(
-        ytDlp,
-        [
-          '--dump-single-json',
-          '--no-playlist',
-          '--no-warnings',
-          '--skip-download',
-          '--no-check-formats',
-          '--extractor-retries',
-          '1',
-          '--socket-timeout',
-          '8',
-          ...getCommonYtDlpArgs(platform?.id || url),
-          url,
-        ],
-        { timeout: 35000, maxBuffer: 10 * 1024 * 1024 },
-      ),
+    const result = await runLimitedSubprocess(
+      () =>
+        execFileAsync(
+          ytDlp,
+          [
+            '--dump-single-json',
+            '--no-playlist',
+            '--no-warnings',
+            '--skip-download',
+            '--no-check-formats',
+            '--extractor-retries',
+            '1',
+            '--socket-timeout',
+            '8',
+            ...getCommonYtDlpArgs(platform?.id || url),
+            url,
+          ],
+          { timeout: 35000, maxBuffer: 10 * 1024 * 1024 },
+        ),
+      0,
     )
     stdout = result.stdout
   } catch (error) {
@@ -1009,33 +1020,35 @@ async function scaleVideoWithFfmpeg(inputSource, targetHeight, outputPath) {
   const scaleExpr = `scale='trunc(if(lt(iw,ih),${h},iw*${h}/ih)/2)*2':'trunc(if(lt(iw,ih),ih*${h}/iw,${h})/2)*2'`
 
   try {
-    await runLimitedSubprocess(() =>
-      execFileAsync(
-        ffmpeg,
-        [
-          '-y',
-          '-i',
-          inputSource,
-          '-vf',
-          scaleExpr,
-          '-c:v',
-          'libx264',
-          '-preset',
-          'ultrafast',
-          '-crf',
-          '28',
-          '-pix_fmt',
-          'yuv420p',
-          '-c:a',
-          'aac',
-          '-b:a',
-          '64k',
-          '-movflags',
-          '+faststart',
-          outputPath,
-        ],
-        { timeout: 240000, maxBuffer: 5 * 1024 * 1024 },
-      ),
+    await runLimitedSubprocess(
+      () =>
+        execFileAsync(
+          ffmpeg,
+          [
+            '-y',
+            '-i',
+            inputSource,
+            '-vf',
+            scaleExpr,
+            '-c:v',
+            'libx264',
+            '-preset',
+            'ultrafast',
+            '-crf',
+            '28',
+            '-pix_fmt',
+            'yuv420p',
+            '-c:a',
+            'aac',
+            '-b:a',
+            '64k',
+            '-movflags',
+            '+faststart',
+            outputPath,
+          ],
+          { timeout: 240000, maxBuffer: 5 * 1024 * 1024 },
+        ),
+      2,
     )
   } catch (error) {
     if (error?.code === 'ENOENT') {
@@ -1291,24 +1304,26 @@ async function inspectPlaylistWithYtDlp(url, platform, options = {}) {
   const ytDlp = resolveYtDlpPath()
   let stdout
   try {
-    const result = await runLimitedSubprocess(() =>
-      execFileAsync(
-        ytDlp,
-        [
-          '--flat-playlist',
-          '--dump-single-json',
-          '--no-warnings',
-          '--playlist-start',
-          String(offset + 1),
-          '--playlist-end',
-          String(offset + limit + 1),
-          '--socket-timeout',
-          '10',
-          ...getCommonYtDlpArgs(platform?.id || url),
-          url,
-        ],
-        { timeout: 22000, maxBuffer: 10 * 1024 * 1024 },
-      ),
+    const result = await runLimitedSubprocess(
+      () =>
+        execFileAsync(
+          ytDlp,
+          [
+            '--flat-playlist',
+            '--dump-single-json',
+            '--no-warnings',
+            '--playlist-start',
+            String(offset + 1),
+            '--playlist-end',
+            String(offset + limit + 1),
+            '--socket-timeout',
+            '10',
+            ...getCommonYtDlpArgs(platform?.id || url),
+            url,
+          ],
+          { timeout: 22000, maxBuffer: 10 * 1024 * 1024 },
+        ),
+      0,
     )
     stdout = result.stdout
   } catch (error) {
@@ -1391,19 +1406,21 @@ async function inspectPlaylistWithYtDlp(url, platform, options = {}) {
 async function probeMediaDimensions(mediaUrl) {
   if (!isHttpUrl(mediaUrl)) return null
   try {
-    const { stdout } = await runLimitedSubprocess(() =>
-      execFileAsync(
-        resolveFfprobePath(),
-        [
-          '-v', 'error',
-          '-user_agent', BROWSER_USER_AGENT,
-          '-select_streams', 'v:0',
-          '-show_entries', 'stream=width,height,codec_name,r_frame_rate',
-          '-of', 'json',
-          mediaUrl,
-        ],
-        { timeout: 4500, maxBuffer: 1024 * 1024 },
-      ),
+    const { stdout } = await runLimitedSubprocess(
+      () =>
+        execFileAsync(
+          resolveFfprobePath(),
+          [
+            '-v', 'error',
+            '-user_agent', BROWSER_USER_AGENT,
+            '-select_streams', 'v:0',
+            '-show_entries', 'stream=width,height,codec_name,r_frame_rate',
+            '-of', 'json',
+            mediaUrl,
+          ],
+          { timeout: 4500, maxBuffer: 1024 * 1024 },
+        ),
+      0,
     )
     const stream = JSON.parse(stdout)?.streams?.[0]
     const width = Number(stream?.width || 0)

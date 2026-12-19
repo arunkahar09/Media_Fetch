@@ -11,22 +11,56 @@ const { CHUNK_SIZE_BYTES, decodeHtmlEntities, getStreamHeaders } = require('../s
 const { TEMP_DIR, ensureTempDir, removeFileSafe } = require('../utils/cleanup')
 
 const INSPECT_CACHE_TTL_MS = 10 * 60 * 1000
+const MAX_INSPECT_CACHE_SIZE = 150
 const memoryInspectCache = new Map()
 const inFlightInspects = new Map()
 
+const TRACKING_QUERY_PARAMS = new Set([
+  'utm_source',
+  'utm_medium',
+  'utm_campaign',
+  'utm_term',
+  'utm_content',
+  'igsh',
+  'igshid',
+  'fbclid',
+  'si',
+  'feature',
+  'ref',
+])
+
+function canonicalCacheKey(rawUrl, options = {}) {
+  let normalized = rawUrl
+  try {
+    const parsed = new URL(rawUrl)
+    for (const key of [...parsed.searchParams.keys()]) {
+      if (TRACKING_QUERY_PARAMS.has(key.toLowerCase()) || /^utm_/i.test(key)) {
+        parsed.searchParams.delete(key)
+      }
+    }
+    normalized = parsed.toString()
+  } catch {
+    normalized = rawUrl
+  }
+  return `${normalized}:${options.offset || 0}:${options.limit || 24}`
+}
+
 async function getCachedInspect(url, options = {}) {
+  const cacheKey = canonicalCacheKey(url, options)
   if (redis && redis.status === 'ready') {
     try {
-      const cached = await redis.get(`inspect:v8:${url}:${options.offset || 0}:${options.limit || 24}`)
+      const cached = await redis.get(`inspect:v10:${cacheKey}`)
       if (cached) return JSON.parse(cached)
     } catch {
       // Ignore cache read errors
     }
   }
 
-  const cacheKey = `${url}:${options.offset || 0}:${options.limit || 24}`
   const localEntry = memoryInspectCache.get(cacheKey)
   if (localEntry && localEntry.expiresAt > Date.now()) {
+    // True O(1) LRU promotion: move accessed entry to MRU tail.
+    memoryInspectCache.delete(cacheKey)
+    memoryInspectCache.set(cacheKey, localEntry)
     return localEntry.data
   }
   memoryInspectCache.delete(cacheKey)
@@ -34,19 +68,21 @@ async function getCachedInspect(url, options = {}) {
 }
 
 async function setCachedInspect(url, data, options = {}) {
-  const cacheKey = `${url}:${options.offset || 0}:${options.limit || 24}`
+  const cacheKey = canonicalCacheKey(url, options)
   if (redis && redis.status === 'ready') {
     try {
-      await redis.set(`inspect:v8:${cacheKey}`, JSON.stringify(data), 'EX', 600)
+      await redis.set(`inspect:v10:${cacheKey}`, JSON.stringify(data), 'EX', 600)
       return
     } catch {
       // Ignore cache write errors
     }
   }
 
-  if (memoryInspectCache.size >= 100) {
-    const oldestKey = memoryInspectCache.keys().next().value
-    memoryInspectCache.delete(oldestKey)
+  if (memoryInspectCache.has(cacheKey)) {
+    memoryInspectCache.delete(cacheKey)
+  } else if (memoryInspectCache.size >= MAX_INSPECT_CACHE_SIZE) {
+    const lruKey = memoryInspectCache.keys().next().value
+    memoryInspectCache.delete(lruKey)
   }
   memoryInspectCache.set(cacheKey, {
     data,
@@ -55,6 +91,7 @@ async function setCachedInspect(url, data, options = {}) {
 }
 
 async function inspectController(req, res) {
+  const startedAt = Date.now()
   const url = req.validatedUrl
   const platform = detectPlatform(url)
 
@@ -66,60 +103,68 @@ async function inspectController(req, res) {
   }
 
   const options = req.inspectOptions || { offset: 0, limit: 24 }
-  let data = await getCachedInspect(url, options)
-  if (!data) {
-    const flightKey = `${url}:${options.offset}:${options.limit}`
-    let pending = inFlightInspects.get(flightKey)
-    if (!pending) {
-      pending = inspectMedia(url, platform, options).finally(() => {
-        inFlightInspects.delete(flightKey)
-      })
-      inFlightInspects.set(flightKey, pending)
-    }
-    data = await pending
-    await setCachedInspect(url, data, options)
+  const cached = await getCachedInspect(url, options)
+  if (cached) {
+    console.log(`[inspect] ${platform.id} cache-hit ${Date.now() - startedAt}ms`)
+    return res.json(cached)
   }
 
+  const flightKey = canonicalCacheKey(url, options)
+  let pending = inFlightInspects.get(flightKey)
+  if (!pending) {
+    pending = inspectMedia(url, platform, options).finally(() => {
+      inFlightInspects.delete(flightKey)
+    })
+    inFlightInspects.set(flightKey, pending)
+  }
+  const data = await pending
+
   if (data?.kind === 'profile') {
+    await setCachedInspect(url, data, options)
+    console.log(`[inspect] ${platform.id} profile ${Date.now() - startedAt}ms`)
     return res.json(data)
   }
 
   if (data?.kind === 'collection') {
-    const items = []
-    for (const item of data.items || []) {
-      const savedItem = await prisma.mediaRequest.create({
-        data: {
-          url: item.url || url,
-          platform: platform.name,
-          title: String(item.title || data.title || 'Media').slice(0, 180),
-          thumbnail: item.thumbnail || '',
-          mediaType: item.isVideo ? 'video' : 'image',
-          formats: {
-            create: (item.formats || []).map((format) => ({
-              label: String(format.label || 'MP4').slice(0, 30),
-              quality: String(format.quality || '').slice(0, 60),
-              downloadUrl: format.url,
-            })),
+    const items = await Promise.all(
+      (data.items || []).map(async (item) => {
+        const savedItem = await prisma.mediaRequest.create({
+          data: {
+            url: item.url || url,
+            platform: platform.name,
+            title: String(item.title || data.title || 'Media').slice(0, 180),
+            thumbnail: item.thumbnail || '',
+            mediaType: item.isVideo ? 'video' : 'image',
+            formats: {
+              create: (item.formats || []).map((format) => ({
+                label: String(format.label || 'MP4').slice(0, 30),
+                quality: String(format.quality || '').slice(0, 60),
+                downloadUrl: format.url,
+              })),
+            },
           },
-        },
-        include: { formats: true },
-      })
-      items.push({
-        ...item,
-        formats: savedItem.formats.map((f, index) => ({
-          id: f.id,
-          label: f.label,
-          quality: f.quality,
-          width: item.formats[index]?.width || null,
-          height: item.formats[index]?.height || null,
-          fps: item.formats[index]?.fps || null,
-          codec: item.formats[index]?.codec || null,
-          filesize: item.formats[index]?.filesize || null,
-          direct: Boolean(item.formats[index]?.direct),
-        })),
-      })
-    }
-    return res.json({ ...data, items })
+          include: { formats: true },
+        })
+        return {
+          ...item,
+          formats: savedItem.formats.map((f, index) => ({
+            id: f.id,
+            label: f.label,
+            quality: f.quality,
+            width: item.formats[index]?.width || null,
+            height: item.formats[index]?.height || null,
+            fps: item.formats[index]?.fps || null,
+            codec: item.formats[index]?.codec || null,
+            filesize: item.formats[index]?.filesize || null,
+            direct: Boolean(item.formats[index]?.direct),
+          })),
+        }
+      }),
+    )
+    const responsePayload = { ...data, items }
+    await setCachedInspect(url, responsePayload, options)
+    console.log(`[inspect] ${platform.id} collection(${items.length}) ${Date.now() - startedAt}ms`)
+    return res.json(responsePayload)
   }
 
   const saved = await prisma.mediaRequest.create({
@@ -140,7 +185,7 @@ async function inspectController(req, res) {
     include: { formats: true },
   })
 
-  return res.json({
+  const responsePayload = {
     ...data,
     requestId: saved.id,
     formats: saved.formats.map((f, index) => ({
@@ -154,7 +199,10 @@ async function inspectController(req, res) {
       filesize: data.formats[index]?.filesize || null,
       direct: Boolean(data.formats[index]?.direct),
     })),
-  })
+  }
+  await setCachedInspect(url, responsePayload, options)
+  console.log(`[inspect] ${platform.id} fresh ${Date.now() - startedAt}ms`)
+  return res.json(responsePayload)
 }
 
 async function historyController(_req, res) {

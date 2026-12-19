@@ -491,6 +491,13 @@ export default function App() {
   const isHomeOrAbout = activePage === 'home' || activePage === 'about'
 
   useEffect(() => {
+    const canonicalPath =
+      activePage === 'home' || activePage === 'about' ? '/' : `/${activePage}`
+    const canonicalEl = document.querySelector('link[rel="canonical"]')
+    if (canonicalEl) {
+      canonicalEl.setAttribute('href', `https://videodropper-ak.vercel.app${canonicalPath}`)
+    }
+
     if (activePage === 'privacy') {
       document.title = 'Privacy Policy - VideoDropper'
       return

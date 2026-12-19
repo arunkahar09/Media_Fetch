@@ -89,7 +89,7 @@ async function inspectViaInnerTube(url) {
   const videoId = extractYouTubeVideoId(url)
   if (!videoId) return null
 
-  for (const clientCfg of INNERTUBE_CLIENTS) {
+  const tryClient = async (clientCfg) => {
     const response = await fetch(
       'https://www.youtube.com/youtubei/v1/player?prettyPrint=false',
       {
@@ -106,11 +106,11 @@ async function inspectViaInnerTube(url) {
         }),
         signal: AbortSignal.timeout(4500),
       },
-    ).catch(() => null)
+    )
 
-    if (!response || !response.ok) continue
+    if (!response.ok) throw new Error(`HTTP ${response.status}`)
     const data = await response.json().catch(() => null)
-    if (data?.playabilityStatus?.status !== 'OK') continue
+    if (data?.playabilityStatus?.status !== 'OK') throw new Error('Not playable')
 
     const rawStreams = [
       ...(Array.isArray(data?.streamingData?.formats) ? data.streamingData.formats : []),
@@ -119,7 +119,7 @@ async function inspectViaInnerTube(url) {
         : []),
     ].filter((f) => isHttpUrl(f?.url))
 
-    if (rawStreams.length === 0) continue
+    if (rawStreams.length === 0) throw new Error('No streams')
 
     const thumbs = data?.videoDetails?.thumbnail?.thumbnails || []
     const bestThumb =
@@ -132,7 +132,7 @@ async function inspectViaInnerTube(url) {
     }
 
     const formats = extractFormats(syntheticInfo)
-    if (formats.length === 0) continue
+    if (formats.length === 0) throw new Error('No formats')
 
     return {
       title: String(syntheticInfo.title).trim().slice(0, 180) || 'YouTube Video',
@@ -143,7 +143,11 @@ async function inspectViaInnerTube(url) {
     }
   }
 
-  return null
+  try {
+    return await Promise.any(INNERTUBE_CLIENTS.map(tryClient))
+  } catch {
+    return null
+  }
 }
 
 async function inspect(url, platform, options = {}) {
